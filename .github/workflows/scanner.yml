@@ -1,0 +1,791 @@
+name: Alhakimi100 - RSI6 V1.2.6 VIP Scanner
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Live Telegram test or optional deployment and diagnostics'
+        type: choice
+        options: [telegram_campaign, telegram_live, telegram_test, continuous_check, sample, market, stability, deploy_24_7]
+        default: telegram_campaign
+      sessions:
+        description: "Finite live test campaign: number of consecutive 354-minute jobs"
+        type: choice
+        options: ['2', '3', '4']
+        default: '2'
+      strict_boundary:
+        description: 'Require REST at hour transition (slower)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alhakimi100-scanner
+  cancel-in-progress: false
+
+jobs:
+  scanner-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: '1'
+      STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
+      TEST_MODE: ${{ inputs.mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependency
+        run: python -m pip install 'aiohttp>=3.10,<4'
+      - name: Verify scanner and run self-tests
+        run: |
+          python -m py_compile scanner.py
+          STRICT_BOUNDARY=0 python scanner.py --self-test
+          STRICT_BOUNDARY=1 python scanner.py --self-test
+          echo 'LOCAL_VALIDATION_PASS; 20h performance self-tests passed; live parity and reliability not established'
+          echo 'REPORT_SCOPE: persistent database required across 20h windows; finite campaigns do not retain state across independent runs'
+
+      - name: Telegram connection test
+        if: ${{ inputs.mode == 'telegram_test' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+        run: python -u scanner.py --telegram-test
+
+      - name: Real BingX signals to Telegram BOT and VIP
+        if: ${{ inputs.mode == 'telegram_live' }}
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+          SCAN_SAMPLE: '0'
+        run: |
+          set -euo pipefail
+          python -u scanner.py --telegram-check
+          echo 'LIVE_MARKET_ALERT_TEST_STARTED; duration=354m'
+          set +e
+          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee live.log
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          [[ "${codes[1]}" == 0 ]] || exit 1
+          [[ "${codes[0]}" == 124 ]] || { echo 'Scanner exited before test deadline'; exit 1; }
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          s = Path('live.log').read_text()
+          detected = re.findall(r'\bSIGNAL (\S+) (LONG|SHORT) RSI=', s)
+          sent = re.findall(r'\bSENT (\S+) destination=(BOT|VIP)\b', s)
+          targets = {}
+          for key, dest in sent:
+              targets.setdefault(key, set()).add(dest)
+          both = sum(v == {'BOT', 'VIP'} for v in targets.values())
+          print('LIVE_DETECTED', len(detected), 'LONG', sum(d == 'LONG' for _,d in detected), 'SHORT', sum(d == 'SHORT' for _,d in detected))
+          print('LIVE_SENT_BOT', sum(d == 'BOT' for _,d in sent))
+          print('LIVE_SENT_VIP', sum(d == 'VIP' for _,d in sent))
+          print('LIVE_ALERTS_BOTH_DESTINATIONS', both)
+          if 'LIVE_GATE PASS' not in s:
+              raise SystemExit('FAIL: market readiness gate not reached')
+          if not detected:
+              print('INCONCLUSIVE: no market signal during this run')
+          elif both != len(detected):
+              raise SystemExit('INCOMPLETE: not every detected signal was confirmed at both destinations')
+          else:
+              print('OBSERVED_LIVE_DELIVERY_PASS; verify messages in Telegram')
+          PY
+
+      - name: Market diagnostics only (no Telegram alerts)
+        if: ${{ inputs.mode == 'sample' || inputs.mode == 'market' || inputs.mode == 'stability' }}
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ''
+          TELEGRAM_CHAT_ID: ''
+          TELEGRAM_VIP_CHAT_ID: ''
+        run: |
+          case "$TEST_MODE" in
+            sample) export SCAN_SAMPLE=1; duration=3m ;;
+            market) export SCAN_SAMPLE=0; duration=20m ;;
+            stability) export SCAN_SAMPLE=0; duration=90m ;;
+            *) exit 2 ;;
+          esac
+          set +e
+          timeout --kill-after=20s "$duration" python -u scanner.py 2>&1 | tee scanner.log
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          [[ "${codes[1]}" == 0 ]] || exit 1
+          if [[ "$TEST_MODE" == sample ]]; then
+            [[ "${codes[0]}" == 0 ]] || exit 1
+          else
+            [[ "${codes[0]}" == 124 ]] || exit 1
+          fi
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          s = Path('scanner.log').read_text()
+          rows = re.findall(r'PROGRESS ready=(\d+)/(\d+) quarantined=(\d+)', s)
+          assert len(rows) >= 3, 'Missing progress samples'
+          for r,n,q in rows[-3:]:
+              r,n,q = map(int,(r,n,q))
+              assert n > q and r/(n-q) >= .95, 'Coverage below 95%'
+          assert 'LIVE_GATE PASS' in s, 'No readiness gate'
+          audit = re.findall(r'RSI_AUDIT evaluations=(\d+) audits=(\d+) mismatch=(\d+)', s)
+          assert audit and int(audit[-1][0]) > 0 and int(audit[-1][1]) > 0
+          assert int(audit[-1][2]) == 0, 'Internal RSI mismatch'
+          assert 'RSI_MISMATCH' not in s
+          print('COVERAGE_AND_INTERNAL_RSI_PASS; external BingX chart parity pending')
+          for event in ('SIGNAL ', 'SENT ', 'TELEGRAM_ERROR ', 'TELEGRAM_RETRY ', 'ALERT_EXPIRED ', 'ROLLOVER ', 'BOUNDARY_READY ', 'LATE_CORRECTION ', 'REST_CORRECTION ', 'QUARANTINED '):
+              print(event.strip(), sum(event in x for x in s.splitlines()))
+          lat = [int(x) for x in re.findall(r'BOUNDARY_READY .*?delay_ms=(\d+)',s)]
+          if lat:
+              lat.sort()
+              print('BOUNDARY_READY observed count',len(lat),'p50_ms',lat[(len(lat)-1)//2],'max_ms',lat[-1])
+          else:
+              print('NO_LIVE_BOUNDARY_OBSERVED')
+          print('Live signal and delivery acceptance requires observed signals; no guarantee of zero missed signals')
+          PY
+          grep 'PROGRESS ready=' scanner.log | tail -5
+          grep 'RSI_AUDIT' scanner.log | tail -5
+
+      - name: Upload temporary scanner log
+        if: ${{ always() && (inputs.mode == 'sample' || inputs.mode == 'market' || inputs.mode == 'stability') }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: alhakimi100-v1.2.5-${{ inputs.mode }}-log
+          path: scanner.log
+          if-no-files-found: ignore
+
+  deploy:
+    if: ${{ inputs.mode == 'deploy_24_7' }}
+    needs: scanner-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout trusted main
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Deploy service to existing private Linux host
+        shell: bash
+        env:
+          SSH_HOST: ${{ secrets.SCANNER_SSH_HOST }}
+          SSH_USER: ${{ secrets.SCANNER_SSH_USER }}
+          SSH_KEY: ${{ secrets.SCANNER_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SCANNER_SSH_KNOWN_HOSTS }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+          STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Deploy only from main'; exit 1; }
+          [[ "$SSH_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$SSH_USER" != root ]] || { echo 'Set valid SSH host and non-root user'; exit 1; }
+          [[ -n "$SSH_KEY" && -n "$SSH_KNOWN_HOSTS" ]] || { echo 'Missing SSH secrets'; exit 1; }
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/payload"
+          printf '%s\n' "$SSH_KEY" > "$work/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$work/known_hosts"
+          cp scanner.py "$work/payload/scanner.py"
+          python - "$work/payload/scanner.env" <<'PY'
+          import os,re,sys
+          values = {k:os.environ[k].strip() for k in ('TELEGRAM_BOT_TOKEN','TELEGRAM_CHAT_ID','TELEGRAM_VIP_CHAT_ID','STRICT_BOUNDARY')}
+          patterns = {'TELEGRAM_BOT_TOKEN':r'\d+:[A-Za-z0-9_-]+','TELEGRAM_CHAT_ID':r'[1-9]\d*','TELEGRAM_VIP_CHAT_ID':r'-[1-9]\d*','STRICT_BOUNDARY':r'[01]'}
+          if not all(re.fullmatch(patterns[k],v) for k,v in values.items()):
+              sys.exit('Invalid Telegram secret format (values hidden)')
+          with open(sys.argv[1],'w') as f:
+              for k,v in values.items(): f.write(f'{k}={v}\n')
+          PY
+          cat > "$work/payload/alhakimi100.service" <<'SERVICE'
+          [Unit]
+          Description=Alhakimi100 RSI6 continuous scanner
+          After=network-online.target
+          StartLimitIntervalSec=0
+          [Service]
+          Type=simple
+          WorkingDirectory=%h/.local/share/alhakimi100
+          EnvironmentFile=%h/.config/alhakimi100/scanner.env
+          Environment=SCANNER_DB=%h/.local/share/alhakimi100/state.sqlite3
+          Environment=PYTHONUNBUFFERED=1
+          ExecStart=%h/.local/share/alhakimi100/venv/bin/python %h/.local/share/alhakimi100/scanner.py --continuous
+          Restart=always
+          RestartSec=15
+          TimeoutStopSec=30
+          UMask=0077
+          NoNewPrivileges=true
+          [Install]
+          WantedBy=default.target
+          SERVICE
+          cat > "$work/payload/deploy.sh" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          stage=$1
+          [[ $(id -u) != 0 ]] || { echo 'Use a dedicated non-root user'; exit 1; }
+          [[ $(loginctl show-user "$(id -un)" -p Linger --value) == yes ]] || { echo 'Enable user lingering on the host first'; exit 1; }
+          systemctl --user show-environment >/dev/null
+          app="$HOME/.local/share/alhakimi100"
+          conf="$HOME/.config/alhakimi100"
+          unit="$HOME/.config/systemd/user"
+          mkdir -p "$app" "$conf" "$unit"
+          chmod 700 "$app" "$conf"
+          if [[ ! -x "$app/venv/bin/python" ]]; then python3 -m venv "$app/venv"; fi
+          "$app/venv/bin/python" -m pip install 'aiohttp>=3.10,<4'
+          "$app/venv/bin/python" -m py_compile "$stage/scanner.py"
+          STRICT_BOUNDARY=0 "$app/venv/bin/python" "$stage/scanner.py" --self-test
+          STRICT_BOUNDARY=1 "$app/venv/bin/python" "$stage/scanner.py" --self-test
+          (
+            set -a
+            source "$stage/scanner.env"
+            set +a
+            "$app/venv/bin/python" "$stage/scanner.py" --telegram-check
+          )
+          # Stop the old service before replacing its code; keep its database intact.
+          if systemctl --user is-active --quiet alhakimi100.service; then
+            systemctl --user stop alhakimi100.service
+          fi
+          install -m 600 "$stage/scanner.py" "$app/scanner.py"
+          install -m 600 "$stage/scanner.env" "$conf/scanner.env"
+          install -m 600 "$stage/alhakimi100.service" "$unit/alhakimi100.service"
+          systemctl --user daemon-reload
+          systemctl --user enable alhakimi100.service
+          systemctl --user restart alhakimi100.service
+          sleep 5
+          systemctl --user is-active --quiet alhakimi100.service
+          echo 'SERVICE_STARTED; verify live readiness and delivery on host'
+          REMOTE
+          tar -C "$work/payload" -cf - . | ssh -T -i "$work/key" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$work/known_hosts" -o ConnectTimeout=20 \
+            "$SSH_USER@$SSH_HOST" \
+            'set -eu; umask 077; stage=$(mktemp -d); trap '\''rm -rf "$stage"'\'' EXIT; tar -xf - -C "$stage"; bash "$stage/deploy.sh" "$stage"'
+
+  campaign_1:
+    name: Live campaign session 1
+    if: ${{ inputs.mode == 'telegram_campaign' && github.ref == 'refs/heads/main' }}
+    needs: scanner-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: '1'
+      STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
+      SCAN_SAMPLE: '0'
+      SESSION: '1'
+    steps:
+      - name: Record setup start
+        run: |
+          date +%s > "$RUNNER_TEMP/job-start"
+          echo "SCANNER_DB=$RUNNER_TEMP/alhakimi100-state/state.sqlite3" >> "$GITHUB_ENV"
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install 'aiohttp>=3.10,<4' 'cryptography>=44,<48'
+      - name: Real market alert test (354 minutes)
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$(dirname "$SCANNER_DB")"
+          python -u scanner.py --telegram-check
+          elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/job-start") ))
+          [[ "$elapsed" -lt 180 ]] || { echo "FAIL: setup consumed handoff safety margin"; exit 1; }
+          start_ms=$(date +%s%3N)
+          export START_MS="$start_ms"
+          if [[ -f "$RUNNER_TEMP/previous-end-ms" ]]; then
+            previous=$(cat "$RUNNER_TEMP/previous-end-ms")
+            echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
+          fi
+          echo "CAMPAIGN_SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          set +e
+          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          end_ms=$(date +%s%3N)
+          printf '%s' "$end_ms" > "$RUNNER_TEMP/session-end-ms"
+          [[ "${codes[1]}" == 0 && "${codes[0]}" == 124 ]] || { echo 'FAIL: Scanner stopped early or log failed'; exit 1; }
+          python - <<'PYREPORT'
+          import os, pathlib, sqlite3, re
+          log = pathlib.Path(os.environ['RUNNER_TEMP'], 'live.log').read_text()
+          if 'LIVE_GATE PASS' not in log:
+              raise SystemExit('FAIL: readiness gate not reached')
+          audit = re.findall(r'RSI_AUDIT evaluations=(\d+) audits=(\d+) mismatch=(\d+)', log)
+          if not audit or int(audit[-1][1]) == 0 or int(audit[-1][2]) != 0 or 'RSI_MISMATCH' in log:
+              raise SystemExit('FAIL: internal RSI audit')
+          with sqlite3.connect(os.environ['SCANNER_DB']) as db:
+              rows = db.execute('SELECT s.id, o.label, o.state FROM signals s LEFT JOIN outbox o ON s.id=o.id WHERE s.stamp>=?', (int(os.environ['START_MS']),)).fetchall()
+              by_signal = {}
+              for key, label, state in rows:
+                  by_signal.setdefault(key, {})[label] = state
+              both = sum(d.get('BOT') == d.get('VIP') == 'sent' for d in by_signal.values())
+              print('LIVE_DETECTED', len(by_signal), 'LONG',sum(k.endswith(':LONG') for k in by_signal), 'SHORT',sum(k.endswith(':SHORT') for k in by_signal))
+              print('LIVE_SENT_BOT',sum(d.get('BOT') == 'sent' for d in by_signal.values()))
+              print('LIVE_SENT_VIP',sum(d.get('VIP') == 'sent' for d in by_signal.values()))
+              print('LIVE_ALERTS_BOTH_DESTINATIONS',both)
+              print('PENDING_HANDOFF',db.execute("SELECT count(*) FROM outbox WHERE state='pending'").fetchone()[0])
+              print('CAMPAIGN_UNSENT_DESTINATIONS',db.execute("SELECT state,count(*) FROM outbox WHERE state!='sent' GROUP BY state").fetchall())
+              if not by_signal:
+                  print('INCONCLUSIVE: no new live signals this session')
+              elif both == len(by_signal):
+                  print('OBSERVED_LIVE_DELIVERY_PASS')
+              else:
+                  print('INCOMPLETE: some alerts not confirmed at both destinations; pending items may carry over')
+          print('External BingX RSI parity and zero-loss acceptance remain unproven')
+          PYREPORT
+      - name: Seal state for next test
+        if: ${{ fromJSON(inputs.sessions) > 1 }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          python - <<'PYSEAL'
+          import hashlib, os, pathlib, sqlite3, struct
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          backup = root / 'state-backup.sqlite3'
+          with sqlite3.connect(os.environ['SCANNER_DB']) as source, sqlite3.connect(backup) as target:
+              source.backup(target)
+              assert target.execute('PRAGMA quick_check').fetchone() == ('ok',)
+              target.execute('PRAGMA journal_mode=DELETE')
+          ended = int((root/'session-end-ms').read_text())
+          aad = ('Alhakimi100 campaign state v1:' + os.environ['GITHUB_RUN_ID']).encode()
+          key = hashlib.sha256(aad + b'\0' + os.environ['TELEGRAM_BOT_TOKEN'].encode()).digest()
+          nonce = os.urandom(12)
+          blob = nonce + AESGCM(key).encrypt(nonce, struct.pack('>Q', ended)+backup.read_bytes(), aad)
+          (root/'state.enc').write_bytes(blob)
+          backup.unlink()
+          print('HANDOFF_ENCRYPTED_PASS')
+          PYSEAL
+      - name: Upload encrypted handoff only
+        if: ${{ fromJSON(inputs.sessions) > 1 }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: state-${{ github.run_attempt }}-1
+          path: ${{ runner.temp }}/state.enc
+          retention-days: 2
+          if-no-files-found: error
+
+  campaign_2:
+    name: Live campaign session 2
+    if: ${{ inputs.mode == 'telegram_campaign' && github.ref == 'refs/heads/main' }}
+    needs: campaign_1
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: '1'
+      STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
+      SCAN_SAMPLE: '0'
+      SESSION: '2'
+    steps:
+      - name: Record setup start
+        run: |
+          date +%s > "$RUNNER_TEMP/job-start"
+          echo "SCANNER_DB=$RUNNER_TEMP/alhakimi100-state/state.sqlite3" >> "$GITHUB_ENV"
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install 'aiohttp>=3.10,<4' 'cryptography>=44,<48'
+      - name: Download previous encrypted state
+        uses: actions/download-artifact@v5
+        with:
+          name: state-${{ github.run_attempt }}-1
+          path: ${{ runner.temp }}/handoff
+      - name: Restore encrypted state
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          STATE_IN: ${{ runner.temp }}/handoff/state.enc
+        run: |
+          python - <<'PYRESTORE'
+          import hashlib, os, pathlib, sqlite3, struct
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p = pathlib.Path(os.environ['SCANNER_DB'])
+          aad = ('Alhakimi100 campaign state v1:' + os.environ['GITHUB_RUN_ID']).encode()
+          key = hashlib.sha256(aad + b'\0' + os.environ['TELEGRAM_BOT_TOKEN'].encode()).digest()
+          blob = pathlib.Path(os.environ['STATE_IN']).read_bytes()
+          plain = AESGCM(key).decrypt(blob[:12], blob[12:], aad)
+          ended, = struct.unpack('>Q', plain[:8])
+          p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+          p.write_bytes(plain[8:]); p.chmod(0o600)
+          with sqlite3.connect(p) as db:
+              assert db.execute('PRAGMA quick_check').fetchone() == ('ok',), 'Restored database invalid'
+          pathlib.Path(os.environ['RUNNER_TEMP'], 'previous-end-ms').write_text(str(ended))
+          print('HANDOFF_RESTORE_PASS')
+          PYRESTORE
+      - name: Real market alert test (354 minutes)
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$(dirname "$SCANNER_DB")"
+          python -u scanner.py --telegram-check
+          elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/job-start") ))
+          [[ "$elapsed" -lt 180 ]] || { echo "FAIL: setup consumed handoff safety margin"; exit 1; }
+          start_ms=$(date +%s%3N)
+          export START_MS="$start_ms"
+          if [[ "${{ inputs.sessions }}" == "$SESSION" ]]; then
+            export REPORT_FINAL_END_MS="$((start_ms + 354*60*1000))"
+          fi
+          if [[ -f "$RUNNER_TEMP/previous-end-ms" ]]; then
+            previous=$(cat "$RUNNER_TEMP/previous-end-ms")
+            echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
+          fi
+          echo "CAMPAIGN_SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          set +e
+          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          end_ms=$(date +%s%3N)
+          printf '%s' "$end_ms" > "$RUNNER_TEMP/session-end-ms"
+          [[ "${codes[1]}" == 0 && "${codes[0]}" == 124 ]] || { echo 'FAIL: Scanner stopped early or log failed'; exit 1; }
+          python - <<'PYREPORT'
+          import os, pathlib, sqlite3, re
+          log = pathlib.Path(os.environ['RUNNER_TEMP'], 'live.log').read_text()
+          if 'LIVE_GATE PASS' not in log:
+              raise SystemExit('FAIL: readiness gate not reached')
+          audit = re.findall(r'RSI_AUDIT evaluations=(\d+) audits=(\d+) mismatch=(\d+)', log)
+          if not audit or int(audit[-1][1]) == 0 or int(audit[-1][2]) != 0 or 'RSI_MISMATCH' in log:
+              raise SystemExit('FAIL: internal RSI audit')
+          with sqlite3.connect(os.environ['SCANNER_DB']) as db:
+              rows = db.execute('SELECT s.id, o.label, o.state FROM signals s LEFT JOIN outbox o ON s.id=o.id WHERE s.stamp>=?', (int(os.environ['START_MS']),)).fetchall()
+              by_signal = {}
+              for key, label, state in rows:
+                  by_signal.setdefault(key, {})[label] = state
+              both = sum(d.get('BOT') == d.get('VIP') == 'sent' for d in by_signal.values())
+              print('LIVE_DETECTED', len(by_signal), 'LONG',sum(k.endswith(':LONG') for k in by_signal), 'SHORT',sum(k.endswith(':SHORT') for k in by_signal))
+              print('LIVE_SENT_BOT',sum(d.get('BOT') == 'sent' for d in by_signal.values()))
+              print('LIVE_SENT_VIP',sum(d.get('VIP') == 'sent' for d in by_signal.values()))
+              print('LIVE_ALERTS_BOTH_DESTINATIONS',both)
+              print('PENDING_HANDOFF',db.execute("SELECT count(*) FROM outbox WHERE state='pending'").fetchone()[0])
+              print('CAMPAIGN_UNSENT_DESTINATIONS',db.execute("SELECT state,count(*) FROM outbox WHERE state!='sent' GROUP BY state").fetchall())
+              if not by_signal:
+                  print('INCONCLUSIVE: no new live signals this session')
+              elif both == len(by_signal):
+                  print('OBSERVED_LIVE_DELIVERY_PASS')
+              else:
+                  print('INCOMPLETE: some alerts not confirmed at both destinations; pending items may carry over')
+          if os.getenv('REPORT_FINAL_END_MS'):
+              if 'PERFORMANCE_CLOSEOUT_DELIVERY_PASS' not in log or 'PERFORMANCE_CLOSEOUT_INCOMPLETE' in log:
+                  raise SystemExit('FAIL: final report delivery or inclusion not confirmed')
+              if 'PERFORMANCE_CLOSEOUT_VALUES_INCOMPLETE' in log:
+                  print('INCOMPLETE: some reported values are N/A; see report')
+          print('External BingX RSI parity and zero-loss acceptance remain unproven')
+          PYREPORT
+      - name: Seal state for next test
+        if: ${{ fromJSON(inputs.sessions) > 2 }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          python - <<'PYSEAL'
+          import hashlib, os, pathlib, sqlite3, struct
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          backup = root / 'state-backup.sqlite3'
+          with sqlite3.connect(os.environ['SCANNER_DB']) as source, sqlite3.connect(backup) as target:
+              source.backup(target)
+              assert target.execute('PRAGMA quick_check').fetchone() == ('ok',)
+              target.execute('PRAGMA journal_mode=DELETE')
+          ended = int((root/'session-end-ms').read_text())
+          aad = ('Alhakimi100 campaign state v1:' + os.environ['GITHUB_RUN_ID']).encode()
+          key = hashlib.sha256(aad + b'\0' + os.environ['TELEGRAM_BOT_TOKEN'].encode()).digest()
+          nonce = os.urandom(12)
+          blob = nonce + AESGCM(key).encrypt(nonce, struct.pack('>Q', ended)+backup.read_bytes(), aad)
+          (root/'state.enc').write_bytes(blob)
+          backup.unlink()
+          print('HANDOFF_ENCRYPTED_PASS')
+          PYSEAL
+      - name: Upload encrypted handoff only
+        if: ${{ fromJSON(inputs.sessions) > 2 }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: state-${{ github.run_attempt }}-2
+          path: ${{ runner.temp }}/state.enc
+          retention-days: 2
+          if-no-files-found: error
+
+  campaign_3:
+    name: Live campaign session 3
+    if: ${{ inputs.mode == 'telegram_campaign' && github.ref == 'refs/heads/main' && fromJSON(inputs.sessions) >= 3 }}
+    needs: campaign_2
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: '1'
+      STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
+      SCAN_SAMPLE: '0'
+      SESSION: '3'
+    steps:
+      - name: Record setup start
+        run: |
+          date +%s > "$RUNNER_TEMP/job-start"
+          echo "SCANNER_DB=$RUNNER_TEMP/alhakimi100-state/state.sqlite3" >> "$GITHUB_ENV"
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install 'aiohttp>=3.10,<4' 'cryptography>=44,<48'
+      - name: Download previous encrypted state
+        uses: actions/download-artifact@v5
+        with:
+          name: state-${{ github.run_attempt }}-2
+          path: ${{ runner.temp }}/handoff
+      - name: Restore encrypted state
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          STATE_IN: ${{ runner.temp }}/handoff/state.enc
+        run: |
+          python - <<'PYRESTORE'
+          import hashlib, os, pathlib, sqlite3, struct
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p = pathlib.Path(os.environ['SCANNER_DB'])
+          aad = ('Alhakimi100 campaign state v1:' + os.environ['GITHUB_RUN_ID']).encode()
+          key = hashlib.sha256(aad + b'\0' + os.environ['TELEGRAM_BOT_TOKEN'].encode()).digest()
+          blob = pathlib.Path(os.environ['STATE_IN']).read_bytes()
+          plain = AESGCM(key).decrypt(blob[:12], blob[12:], aad)
+          ended, = struct.unpack('>Q', plain[:8])
+          p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+          p.write_bytes(plain[8:]); p.chmod(0o600)
+          with sqlite3.connect(p) as db:
+              assert db.execute('PRAGMA quick_check').fetchone() == ('ok',), 'Restored database invalid'
+          pathlib.Path(os.environ['RUNNER_TEMP'], 'previous-end-ms').write_text(str(ended))
+          print('HANDOFF_RESTORE_PASS')
+          PYRESTORE
+      - name: Real market alert test (354 minutes)
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$(dirname "$SCANNER_DB")"
+          python -u scanner.py --telegram-check
+          elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/job-start") ))
+          [[ "$elapsed" -lt 180 ]] || { echo "FAIL: setup consumed handoff safety margin"; exit 1; }
+          start_ms=$(date +%s%3N)
+          export START_MS="$start_ms"
+          if [[ "${{ inputs.sessions }}" == "$SESSION" ]]; then
+            export REPORT_FINAL_END_MS="$((start_ms + 354*60*1000))"
+          fi
+          if [[ -f "$RUNNER_TEMP/previous-end-ms" ]]; then
+            previous=$(cat "$RUNNER_TEMP/previous-end-ms")
+            echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
+          fi
+          echo "CAMPAIGN_SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          set +e
+          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          end_ms=$(date +%s%3N)
+          printf '%s' "$end_ms" > "$RUNNER_TEMP/session-end-ms"
+          [[ "${codes[1]}" == 0 && "${codes[0]}" == 124 ]] || { echo 'FAIL: Scanner stopped early or log failed'; exit 1; }
+          python - <<'PYREPORT'
+          import os, pathlib, sqlite3, re
+          log = pathlib.Path(os.environ['RUNNER_TEMP'], 'live.log').read_text()
+          if 'LIVE_GATE PASS' not in log:
+              raise SystemExit('FAIL: readiness gate not reached')
+          audit = re.findall(r'RSI_AUDIT evaluations=(\d+) audits=(\d+) mismatch=(\d+)', log)
+          if not audit or int(audit[-1][1]) == 0 or int(audit[-1][2]) != 0 or 'RSI_MISMATCH' in log:
+              raise SystemExit('FAIL: internal RSI audit')
+          with sqlite3.connect(os.environ['SCANNER_DB']) as db:
+              rows = db.execute('SELECT s.id, o.label, o.state FROM signals s LEFT JOIN outbox o ON s.id=o.id WHERE s.stamp>=?', (int(os.environ['START_MS']),)).fetchall()
+              by_signal = {}
+              for key, label, state in rows:
+                  by_signal.setdefault(key, {})[label] = state
+              both = sum(d.get('BOT') == d.get('VIP') == 'sent' for d in by_signal.values())
+              print('LIVE_DETECTED', len(by_signal), 'LONG',sum(k.endswith(':LONG') for k in by_signal), 'SHORT',sum(k.endswith(':SHORT') for k in by_signal))
+              print('LIVE_SENT_BOT',sum(d.get('BOT') == 'sent' for d in by_signal.values()))
+              print('LIVE_SENT_VIP',sum(d.get('VIP') == 'sent' for d in by_signal.values()))
+              print('LIVE_ALERTS_BOTH_DESTINATIONS',both)
+              print('PENDING_HANDOFF',db.execute("SELECT count(*) FROM outbox WHERE state='pending'").fetchone()[0])
+              print('CAMPAIGN_UNSENT_DESTINATIONS',db.execute("SELECT state,count(*) FROM outbox WHERE state!='sent' GROUP BY state").fetchall())
+              if not by_signal:
+                  print('INCONCLUSIVE: no new live signals this session')
+              elif both == len(by_signal):
+                  print('OBSERVED_LIVE_DELIVERY_PASS')
+              else:
+                  print('INCOMPLETE: some alerts not confirmed at both destinations; pending items may carry over')
+          if os.getenv('REPORT_FINAL_END_MS'):
+              if 'PERFORMANCE_CLOSEOUT_DELIVERY_PASS' not in log or 'PERFORMANCE_CLOSEOUT_INCOMPLETE' in log:
+                  raise SystemExit('FAIL: final report delivery or inclusion not confirmed')
+              if 'PERFORMANCE_CLOSEOUT_VALUES_INCOMPLETE' in log:
+                  print('INCOMPLETE: some reported values are N/A; see report')
+          print('External BingX RSI parity and zero-loss acceptance remain unproven')
+          PYREPORT
+      - name: Seal state for next test
+        if: ${{ fromJSON(inputs.sessions) > 3 }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          python - <<'PYSEAL'
+          import hashlib, os, pathlib, sqlite3, struct
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          backup = root / 'state-backup.sqlite3'
+          with sqlite3.connect(os.environ['SCANNER_DB']) as source, sqlite3.connect(backup) as target:
+              source.backup(target)
+              assert target.execute('PRAGMA quick_check').fetchone() == ('ok',)
+              target.execute('PRAGMA journal_mode=DELETE')
+          ended = int((root/'session-end-ms').read_text())
+          aad = ('Alhakimi100 campaign state v1:' + os.environ['GITHUB_RUN_ID']).encode()
+          key = hashlib.sha256(aad + b'\0' + os.environ['TELEGRAM_BOT_TOKEN'].encode()).digest()
+          nonce = os.urandom(12)
+          blob = nonce + AESGCM(key).encrypt(nonce, struct.pack('>Q', ended)+backup.read_bytes(), aad)
+          (root/'state.enc').write_bytes(blob)
+          backup.unlink()
+          print('HANDOFF_ENCRYPTED_PASS')
+          PYSEAL
+      - name: Upload encrypted handoff only
+        if: ${{ fromJSON(inputs.sessions) > 3 }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: state-${{ github.run_attempt }}-3
+          path: ${{ runner.temp }}/state.enc
+          retention-days: 2
+          if-no-files-found: error
+
+  campaign_4:
+    name: Live campaign session 4
+    if: ${{ inputs.mode == 'telegram_campaign' && github.ref == 'refs/heads/main' && fromJSON(inputs.sessions) >= 4 }}
+    needs: campaign_3
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: '1'
+      STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
+      SCAN_SAMPLE: '0'
+      SESSION: '4'
+    steps:
+      - name: Record setup start
+        run: |
+          date +%s > "$RUNNER_TEMP/job-start"
+          echo "SCANNER_DB=$RUNNER_TEMP/alhakimi100-state/state.sqlite3" >> "$GITHUB_ENV"
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install 'aiohttp>=3.10,<4' 'cryptography>=44,<48'
+      - name: Download previous encrypted state
+        uses: actions/download-artifact@v5
+        with:
+          name: state-${{ github.run_attempt }}-3
+          path: ${{ runner.temp }}/handoff
+      - name: Restore encrypted state
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          STATE_IN: ${{ runner.temp }}/handoff/state.enc
+        run: |
+          python - <<'PYRESTORE'
+          import hashlib, os, pathlib, sqlite3, struct
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          p = pathlib.Path(os.environ['SCANNER_DB'])
+          aad = ('Alhakimi100 campaign state v1:' + os.environ['GITHUB_RUN_ID']).encode()
+          key = hashlib.sha256(aad + b'\0' + os.environ['TELEGRAM_BOT_TOKEN'].encode()).digest()
+          blob = pathlib.Path(os.environ['STATE_IN']).read_bytes()
+          plain = AESGCM(key).decrypt(blob[:12], blob[12:], aad)
+          ended, = struct.unpack('>Q', plain[:8])
+          p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+          p.write_bytes(plain[8:]); p.chmod(0o600)
+          with sqlite3.connect(p) as db:
+              assert db.execute('PRAGMA quick_check').fetchone() == ('ok',), 'Restored database invalid'
+          pathlib.Path(os.environ['RUNNER_TEMP'], 'previous-end-ms').write_text(str(ended))
+          print('HANDOFF_RESTORE_PASS')
+          PYRESTORE
+      - name: Real market alert test (354 minutes)
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$(dirname "$SCANNER_DB")"
+          python -u scanner.py --telegram-check
+          elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/job-start") ))
+          [[ "$elapsed" -lt 180 ]] || { echo "FAIL: setup consumed handoff safety margin"; exit 1; }
+          start_ms=$(date +%s%3N)
+          export START_MS="$start_ms"
+          if [[ "${{ inputs.sessions }}" == "$SESSION" ]]; then
+            export REPORT_FINAL_END_MS="$((start_ms + 354*60*1000))"
+          fi
+          if [[ -f "$RUNNER_TEMP/previous-end-ms" ]]; then
+            previous=$(cat "$RUNNER_TEMP/previous-end-ms")
+            echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
+          fi
+          echo "CAMPAIGN_SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          set +e
+          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          end_ms=$(date +%s%3N)
+          printf '%s' "$end_ms" > "$RUNNER_TEMP/session-end-ms"
+          [[ "${codes[1]}" == 0 && "${codes[0]}" == 124 ]] || { echo 'FAIL: Scanner stopped early or log failed'; exit 1; }
+          python - <<'PYREPORT'
+          import os, pathlib, sqlite3, re
+          log = pathlib.Path(os.environ['RUNNER_TEMP'], 'live.log').read_text()
+          if 'LIVE_GATE PASS' not in log:
+              raise SystemExit('FAIL: readiness gate not reached')
+          audit = re.findall(r'RSI_AUDIT evaluations=(\d+) audits=(\d+) mismatch=(\d+)', log)
+          if not audit or int(audit[-1][1]) == 0 or int(audit[-1][2]) != 0 or 'RSI_MISMATCH' in log:
+              raise SystemExit('FAIL: internal RSI audit')
+          with sqlite3.connect(os.environ['SCANNER_DB']) as db:
+              rows = db.execute('SELECT s.id, o.label, o.state FROM signals s LEFT JOIN outbox o ON s.id=o.id WHERE s.stamp>=?', (int(os.environ['START_MS']),)).fetchall()
+              by_signal = {}
+              for key, label, state in rows:
+                  by_signal.setdefault(key, {})[label] = state
+              both = sum(d.get('BOT') == d.get('VIP') == 'sent' for d in by_signal.values())
+              print('LIVE_DETECTED', len(by_signal), 'LONG',sum(k.endswith(':LONG') for k in by_signal), 'SHORT',sum(k.endswith(':SHORT') for k in by_signal))
+              print('LIVE_SENT_BOT',sum(d.get('BOT') == 'sent' for d in by_signal.values()))
+              print('LIVE_SENT_VIP',sum(d.get('VIP') == 'sent' for d in by_signal.values()))
+              print('LIVE_ALERTS_BOTH_DESTINATIONS',both)
+              print('PENDING_HANDOFF',db.execute("SELECT count(*) FROM outbox WHERE state='pending'").fetchone()[0])
+              print('CAMPAIGN_UNSENT_DESTINATIONS',db.execute("SELECT state,count(*) FROM outbox WHERE state!='sent' GROUP BY state").fetchall())
+              if not by_signal:
+                  print('INCONCLUSIVE: no new live signals this session')
+              elif both == len(by_signal):
+                  print('OBSERVED_LIVE_DELIVERY_PASS')
+              else:
+                  print('INCOMPLETE: some alerts not confirmed at both destinations; pending items may carry over')
+          if os.getenv('REPORT_FINAL_END_MS'):
+              if 'PERFORMANCE_CLOSEOUT_DELIVERY_PASS' not in log or 'PERFORMANCE_CLOSEOUT_INCOMPLETE' in log:
+                  raise SystemExit('FAIL: final report delivery or inclusion not confirmed')
+              if 'PERFORMANCE_CLOSEOUT_VALUES_INCOMPLETE' in log:
+                  print('INCOMPLETE: some reported values are N/A; see report')
+          print('External BingX RSI parity and zero-loss acceptance remain unproven')
+          PYREPORT
