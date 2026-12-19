@@ -32,8 +32,8 @@ API = 'https://open-api.bingx.com'
 WS = 'wss://open-api-swap.bingx.com/swap-market'
 VERSION = '1.5.2'
 H = 3_600_000
-LONG_MAX, SHORT_MIN = 3.6, 98.0
-# Original 1H and 1D thresholds are unchanged.
+# 1H RSI-6 thresholds: LONG at or below 2.70; SHORT at or above 98.20.
+LONG_MAX, SHORT_MIN = 2.70, 98.20
 FRAMES = {'1h': (H, LONG_MAX, SHORT_MIN),
           '1d': (24*H, 5.0, 96.0)}
 REPORT_PERIOD = 20*H
@@ -2047,7 +2047,7 @@ def self_test():
     down = [(a,2000-b) for a,b in up]
     flat = [(a,5.) for a,b in up]
     assert rsi(*seed(up)) == 100 and rsi(*seed(down)) == 0 and rsi(*seed(flat)) == 50
-    assert [direction(v) for v in (3.599,3.6,3.601,97.999,98,98.001)] == ['LONG','LONG',None,None,'SHORT','SHORT']
+    assert [direction(v) for v in (2.699,2.70,2.701,98.199,98.20,98.201)] == ['LONG','LONG',None,None,'SHORT','SHORT']
     assert parse_klines([{'T':t,'c':'123'}]) == [(t,123.)]
     assert parse_klines({'K':{'t':t,'T':t+H-1,'c':'123'}}) == [(t,123.)]
     assert direction(0) == 'LONG' and direction(100) == 'SHORT' and direction(5) is None
@@ -2226,7 +2226,7 @@ def self_test():
         hour,now_ms = old_hour,old_now
     performance_self_test()
     closeout_self_test()
-    print('MULTIFRAME_SELF_TEST PASS: 1H unchanged, 1D thresholds, separate storage, duplicate prevention, alert timeframe, daily alignment')
+    print('MULTIFRAME_SELF_TEST PASS: 1H/1D thresholds, separate storage, duplicate prevention, alert timeframe, daily alignment')
     print('SELF_TEST PASS: RSI reference, thresholds, rollover, late correction, SQLite restore, outbox, lock, independent destinations, expiry, BTC 6H, alert layout and timing, edit failure')
 
 
