@@ -79,6 +79,46 @@ def candle_clock(ms):
     return datetime.fromtimestamp(ms/1000, TZ).strftime('%I:%M %p')
 
 
+def report_price_text(value):
+    """Format a report price without losing useful small-coin decimals."""
+    value = Decimal(format(Decimal(str(value)), '.15g'))
+    text = format(value.normalize(), 'f')
+    return text.rstrip('0').rstrip('.') if '.' in text else text
+
+
+def performance_price_fields(row):
+    """Recover entry/high/low prices from the stored report result.
+
+    The report already stores the leveraged best/worst percentages. Reversing
+    that calculation keeps the database schema unchanged while exposing the
+    actual observed prices in the report image.
+    """
+    if len(row) < 8 or row[5] != 'ready':
+        return None
+    _, direction, best, worst, _, _, _, entry = row[:8]
+    try:
+        entry = Decimal(str(entry))
+        best = Decimal(str(best))
+        worst = Decimal(str(worst))
+        scale = Decimal(100) * REPORT_LEVERAGE
+        if not all(v.is_finite() for v in (entry, best, worst)) or entry <= 0:
+            return None
+        if direction == 'LONG':
+            high = entry * (1 + best / scale)
+            low = entry * (1 + worst / scale)
+        elif direction == 'SHORT':
+            low = entry * (1 - best / scale)
+            high = entry * (1 - worst / scale)
+        else:
+            return None
+        if not all(v.is_finite() and v > 0 for v in (high, low)) or high < low:
+            return None
+        return (report_price_text(entry), report_price_text(high),
+                report_price_text(low))
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+
+
 def minutes(ms):
     return f'{max(0,ms)/60_000:.5f} minutes'
 
@@ -361,7 +401,16 @@ class GoldenImageEngine:
             d.text((82, y+31), f'worst {worst_text}', font=cls.font(19, 'sans'),
                    fill=cls.RED if status == 'ready' and Decimal(worst or 0) < 0 else cls.MUTED,
                    anchor='lm')
-            y += 88
+            prices = performance_price_fields(row)
+            if prices is None:
+                entry_text = high_text = low_text = 'N/A'
+            else:
+                entry_text, high_text, low_text = prices
+            d.text((82, y+58), f'Entry {entry_text} USDT',
+                   font=cls.font(19, 'sans'), fill=cls.MUTED, anchor='lm')
+            d.text((82, y+83), f'High {high_text} USDT  |  Low {low_text} USDT',
+                   font=cls.font(19, 'sans'), fill=cls.MUTED, anchor='lm')
+            y += 118
         d.line((82, y+3, im.width-82, y+3), fill=cls.GOLD_LINE, width=3)
         y += 48
         counted = wins + losses + neutral
@@ -863,7 +912,7 @@ class Store:
           ORDER BY batch""",(REPORT_MINUTE,stamp)).fetchall()
 
     def queue_performance(self,batch,chats,stamp):
-        rows = self.db.execute("""SELECT symbol,direction,best,worst,approximate,status,deadline-accepted
+        rows = self.db.execute("""SELECT symbol,direction,best,worst,approximate,status,deadline-accepted,entry
           FROM performance_tracking WHERE batch=? AND status!='duplicate' ORDER BY accepted,id""",(batch,)).fetchall()
         if not rows or not chats.get('BOT'):
             return False
@@ -2010,7 +2059,7 @@ def performance_self_test():
     from io import BytesIO
     image = Image.open(BytesIO(GoldenImageEngine.alert(spec)))
     assert image.size == SIGNAL_IMAGE_SIZE and image.mode == 'RGB'
-    report = GoldenImageEngine.report([('CORE-USDT','LONG','40','-20',0,'ready')],start,end)
+    report = GoldenImageEngine.report([('CORE-USDT','LONG','40','-20',0,'ready',REPORT_PERIOD,'1')],start,end)
     assert Image.open(BytesIO(report)).width == REPORT_IMAGE_WIDTH
     async def test_report_delivery():
         store=Store(':memory:')
@@ -2286,3 +2335,4 @@ if __name__ == '__main__':
             # Never print an exception traceback containing a Bot API URL/token.
             log.error('FATAL type=%s code=%s',type(e).__name__,getattr(e,'code','-'))
             raise SystemExit(1) from None
+
