@@ -9,7 +9,7 @@ on:
         options: [telegram_campaign, telegram_live, auto_trade_live, telegram_test, continuous_check, sample, market, stability, deploy_24_7]
         default: telegram_campaign
       sessions:
-        description: "Finite live test campaign: number of consecutive 354-minute jobs"
+        description: "Number of consecutive 354-minute sessions for campaign alerts or live auto-trading"
         type: choice
         options: ['2', '3', '4']
         default: '2'
@@ -102,7 +102,7 @@ jobs:
               print('OBSERVED_LIVE_DELIVERY_PASS; verify messages in Telegram')
           PY
 
-      - name: Guarded BingX automatic trading (LIVE - 354 minutes)
+      - name: Guarded BingX automatic trading preflight (no order)
         if: ${{ inputs.mode == 'auto_trade_live' }}
         shell: bash
         env:
@@ -127,22 +127,7 @@ jobs:
           mkdir -p "$(dirname "$SCANNER_DB")"
           python -u scanner.py --telegram-check
           python -u scanner.py --trade-check
-          echo 'GUARDED_LIVE_TRADING_STARTED; duplicate-safe orders, exchange minimum checks, and Telegram emergency controls enabled'
-          set +e
-          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee auto_trade.log
-          codes=("${PIPESTATUS[@]}")
-          set -e
-          [[ "${codes[1]}" == 0 ]] || exit 1
-          [[ "${codes[0]}" == 124 ]] || { echo 'Scanner exited before live trading deadline'; exit 1; }
-          grep -E 'LIVE_TRADING_API_CHECK PASS|TRADE_MINIMUM_REJECT|TRADE_DUPLICATE_OR_ACTIVE|TRADE_RECONCILE|TRADE_TASK_ERROR' auto_trade.log || true
-
-      - name: Upload guarded trading log
-        if: ${{ always() && inputs.mode == 'auto_trade_live' }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: alhakimi-guarded-trading-log-${{ github.run_attempt }}
-          path: auto_trade.log
-          if-no-files-found: ignore
+          echo 'AUTO_LIVE_PREFLIGHT_PASS; the four sequential live sessions start after this check'
 
       - name: Market diagnostics only (no Telegram alerts)
         if: ${{ inputs.mode == 'sample' || inputs.mode == 'market' || inputs.mode == 'stability' }}
@@ -310,8 +295,8 @@ jobs:
             'set -eu; umask 077; stage=$(mktemp -d); trap '\''rm -rf "$stage"'\'' EXIT; tar -xf - -C "$stage"; bash "$stage/deploy.sh" "$stage"'
 
   campaign_1:
-    name: Live campaign session 1
-    if: ${{ inputs.mode == 'telegram_campaign' && github.ref == 'refs/heads/main' }}
+    name: Live campaign / auto-trading session 1
+    if: ${{ (inputs.mode == 'telegram_campaign' || inputs.mode == 'auto_trade_live') && github.ref == 'refs/heads/main' }}
     needs: scanner-test
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -320,6 +305,17 @@ jobs:
       STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
       SCAN_SAMPLE: '0'
       SESSION: '1'
+      TEST_MODE: ${{ inputs.mode }}
+      BINGX_API_KEY: ${{ secrets.BINGX_API_KEY }}
+      BINGX_SECRET_KEY: ${{ secrets.BINGX_SECRET_KEY }}
+      BINGX_API_URL: 'https://open-api.bingx.com'
+      LIVE_TRADING_ENABLED: ${{ inputs.mode == 'auto_trade_live' && '1' || '0' }}
+      TRADE_MARGIN_TYPE: 'CROSSED'
+      TRADE_MAX_MARGIN_USDT: '0.51'
+      TRADE_LEVERAGE_CAP: '20'
+      TRADE_TP_MARGIN_PCT: '50'
+      TRADE_MAX_OPEN_SYMBOLS: '3'
+      TRADE_MANUAL_ACCOUNT_MODE: 'SAME_ACCOUNT_MANUAL'
     steps:
       - name: Record setup start
         run: |
@@ -346,6 +342,10 @@ jobs:
           umask 077
           mkdir -p "$(dirname "$SCANNER_DB")"
           python -u scanner.py --telegram-check
+          if [[ "$TEST_MODE" == "auto_trade_live" ]]; then
+            [[ -n "$BINGX_API_KEY" && -n "$BINGX_SECRET_KEY" ]] || { echo 'Missing BINGX_API_KEY or BINGX_SECRET_KEY'; exit 1; }
+            python -u scanner.py --trade-check
+          fi
           elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/job-start") ))
           [[ "$elapsed" -lt 180 ]] || { echo "FAIL: setup consumed handoff safety margin"; exit 1; }
           start_ms=$(date +%s%3N)
@@ -354,7 +354,7 @@ jobs:
             previous=$(cat "$RUNNER_TEMP/previous-end-ms")
             echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
           fi
-          echo "CAMPAIGN_SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          echo "SESSION_MODE=$TEST_MODE SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
           set +e
           timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
           codes=("${PIPESTATUS[@]}")
@@ -423,8 +423,8 @@ jobs:
           if-no-files-found: error
 
   campaign_2:
-    name: Live campaign session 2
-    if: ${{ inputs.mode == 'telegram_campaign' && github.ref == 'refs/heads/main' }}
+    name: Live campaign / auto-trading session 2
+    if: ${{ (inputs.mode == 'telegram_campaign' || inputs.mode == 'auto_trade_live') && github.ref == 'refs/heads/main' }}
     needs: campaign_1
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -433,6 +433,17 @@ jobs:
       STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
       SCAN_SAMPLE: '0'
       SESSION: '2'
+      TEST_MODE: ${{ inputs.mode }}
+      BINGX_API_KEY: ${{ secrets.BINGX_API_KEY }}
+      BINGX_SECRET_KEY: ${{ secrets.BINGX_SECRET_KEY }}
+      BINGX_API_URL: 'https://open-api.bingx.com'
+      LIVE_TRADING_ENABLED: ${{ inputs.mode == 'auto_trade_live' && '1' || '0' }}
+      TRADE_MARGIN_TYPE: 'CROSSED'
+      TRADE_MAX_MARGIN_USDT: '0.51'
+      TRADE_LEVERAGE_CAP: '20'
+      TRADE_TP_MARGIN_PCT: '50'
+      TRADE_MAX_OPEN_SYMBOLS: '3'
+      TRADE_MANUAL_ACCOUNT_MODE: 'SAME_ACCOUNT_MANUAL'
     steps:
       - name: Record setup start
         run: |
@@ -485,6 +496,10 @@ jobs:
           umask 077
           mkdir -p "$(dirname "$SCANNER_DB")"
           python -u scanner.py --telegram-check
+          if [[ "$TEST_MODE" == "auto_trade_live" ]]; then
+            [[ -n "$BINGX_API_KEY" && -n "$BINGX_SECRET_KEY" ]] || { echo 'Missing BINGX_API_KEY or BINGX_SECRET_KEY'; exit 1; }
+            python -u scanner.py --trade-check
+          fi
           elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/job-start") ))
           [[ "$elapsed" -lt 180 ]] || { echo "FAIL: setup consumed handoff safety margin"; exit 1; }
           start_ms=$(date +%s%3N)
@@ -496,7 +511,7 @@ jobs:
             previous=$(cat "$RUNNER_TEMP/previous-end-ms")
             echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
           fi
-          echo "CAMPAIGN_SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          echo "SESSION_MODE=$TEST_MODE SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
           set +e
           timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
           codes=("${PIPESTATUS[@]}")
@@ -570,8 +585,8 @@ jobs:
           if-no-files-found: error
 
   campaign_3:
-    name: Live campaign session 3
-    if: ${{ inputs.mode == 'telegram_campaign' && github.ref == 'refs/heads/main' && fromJSON(inputs.sessions) >= 3 }}
+    name: Live campaign / auto-trading session 3
+    if: ${{ (inputs.mode == 'telegram_campaign' || inputs.mode == 'auto_trade_live') && github.ref == 'refs/heads/main' && fromJSON(inputs.sessions) >= 3 }}
     needs: campaign_2
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -580,6 +595,17 @@ jobs:
       STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
       SCAN_SAMPLE: '0'
       SESSION: '3'
+      TEST_MODE: ${{ inputs.mode }}
+      BINGX_API_KEY: ${{ secrets.BINGX_API_KEY }}
+      BINGX_SECRET_KEY: ${{ secrets.BINGX_SECRET_KEY }}
+      BINGX_API_URL: 'https://open-api.bingx.com'
+      LIVE_TRADING_ENABLED: ${{ inputs.mode == 'auto_trade_live' && '1' || '0' }}
+      TRADE_MARGIN_TYPE: 'CROSSED'
+      TRADE_MAX_MARGIN_USDT: '0.51'
+      TRADE_LEVERAGE_CAP: '20'
+      TRADE_TP_MARGIN_PCT: '50'
+      TRADE_MAX_OPEN_SYMBOLS: '3'
+      TRADE_MANUAL_ACCOUNT_MODE: 'SAME_ACCOUNT_MANUAL'
     steps:
       - name: Record setup start
         run: |
@@ -632,6 +658,10 @@ jobs:
           umask 077
           mkdir -p "$(dirname "$SCANNER_DB")"
           python -u scanner.py --telegram-check
+          if [[ "$TEST_MODE" == "auto_trade_live" ]]; then
+            [[ -n "$BINGX_API_KEY" && -n "$BINGX_SECRET_KEY" ]] || { echo 'Missing BINGX_API_KEY or BINGX_SECRET_KEY'; exit 1; }
+            python -u scanner.py --trade-check
+          fi
           elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/job-start") ))
           [[ "$elapsed" -lt 180 ]] || { echo "FAIL: setup consumed handoff safety margin"; exit 1; }
           start_ms=$(date +%s%3N)
@@ -643,7 +673,7 @@ jobs:
             previous=$(cat "$RUNNER_TEMP/previous-end-ms")
             echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
           fi
-          echo "CAMPAIGN_SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          echo "SESSION_MODE=$TEST_MODE SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
           set +e
           timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
           codes=("${PIPESTATUS[@]}")
@@ -717,8 +747,8 @@ jobs:
           if-no-files-found: error
 
   campaign_4:
-    name: Live campaign session 4
-    if: ${{ inputs.mode == 'telegram_campaign' && github.ref == 'refs/heads/main' && fromJSON(inputs.sessions) >= 4 }}
+    name: Live campaign / auto-trading session 4
+    if: ${{ (inputs.mode == 'telegram_campaign' || inputs.mode == 'auto_trade_live') && github.ref == 'refs/heads/main' && fromJSON(inputs.sessions) >= 4 }}
     needs: campaign_3
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -727,6 +757,17 @@ jobs:
       STRICT_BOUNDARY: ${{ inputs.strict_boundary && '1' || '0' }}
       SCAN_SAMPLE: '0'
       SESSION: '4'
+      TEST_MODE: ${{ inputs.mode }}
+      BINGX_API_KEY: ${{ secrets.BINGX_API_KEY }}
+      BINGX_SECRET_KEY: ${{ secrets.BINGX_SECRET_KEY }}
+      BINGX_API_URL: 'https://open-api.bingx.com'
+      LIVE_TRADING_ENABLED: ${{ inputs.mode == 'auto_trade_live' && '1' || '0' }}
+      TRADE_MARGIN_TYPE: 'CROSSED'
+      TRADE_MAX_MARGIN_USDT: '0.51'
+      TRADE_LEVERAGE_CAP: '20'
+      TRADE_TP_MARGIN_PCT: '50'
+      TRADE_MAX_OPEN_SYMBOLS: '3'
+      TRADE_MANUAL_ACCOUNT_MODE: 'SAME_ACCOUNT_MANUAL'
     steps:
       - name: Record setup start
         run: |
@@ -779,6 +820,10 @@ jobs:
           umask 077
           mkdir -p "$(dirname "$SCANNER_DB")"
           python -u scanner.py --telegram-check
+          if [[ "$TEST_MODE" == "auto_trade_live" ]]; then
+            [[ -n "$BINGX_API_KEY" && -n "$BINGX_SECRET_KEY" ]] || { echo 'Missing BINGX_API_KEY or BINGX_SECRET_KEY'; exit 1; }
+            python -u scanner.py --trade-check
+          fi
           elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/job-start") ))
           [[ "$elapsed" -lt 180 ]] || { echo "FAIL: setup consumed handoff safety margin"; exit 1; }
           start_ms=$(date +%s%3N)
@@ -790,7 +835,7 @@ jobs:
             previous=$(cat "$RUNNER_TEMP/previous-end-ms")
             echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
           fi
-          echo "CAMPAIGN_SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          echo "SESSION_MODE=$TEST_MODE SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
           set +e
           timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
           codes=("${PIPESTATUS[@]}")
