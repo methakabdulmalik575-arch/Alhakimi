@@ -33,6 +33,18 @@ except ImportError:  # pragma: no cover - the workflow installs Pillow
 API = 'https://open-api.bingx.com'
 WS = 'wss://open-api-swap.bingx.com/swap-market'
 VERSION = '1.5.2'
+NETWORK_RETRY_LIMIT = 5
+NETWORK_RETRY_MAX_DELAY = 30
+# Connection failures are transport errors, not exchange/order decisions.
+# Retry only those errors; HTTP/API rejections must still surface normally.
+TRANSIENT_NETWORK_ERRORS = (
+    aiohttp.ClientConnectionError,
+    aiohttp.ClientPayloadError,
+    asyncio.TimeoutError,
+    asyncio.IncompleteReadError,
+    ConnectionError,
+    OSError,
+)
 H = 3_600_000
 # 1H RSI-6 thresholds: LONG at or below 2.70; SHORT at or above 98.60.
 LONG_MAX, SHORT_MIN = 2.70, 98.60
@@ -1578,16 +1590,27 @@ class Scanner:
                 await asyncio.sleep(.25)
             return await self.parent.rest(path,**params)
         async with self.rest_lock:
-            await asyncio.sleep(max(0,1.1-(time.monotonic()-self.last_rest)))
-            self.last_rest = time.monotonic()
-            async with self.http.get(API+path,params=params) as resp:
-                if resp.status == 429:
-                    await asyncio.sleep(5)
-                resp.raise_for_status()
-                body = await resp.json()
-            if str(body.get('code')) != '0':
-                raise RuntimeError('BingX code '+str(body.get('code')))
-            return body['data']
+            for attempt in range(NETWORK_RETRY_LIMIT):
+                try:
+                    await asyncio.sleep(max(0,1.1-(time.monotonic()-self.last_rest)))
+                    self.last_rest = time.monotonic()
+                    async with self.http.get(API+path,params=params) as resp:
+                        if resp.status == 429:
+                            await asyncio.sleep(5)
+                        resp.raise_for_status()
+                        body = await resp.json()
+                    if str(body.get('code')) != '0':
+                        raise RuntimeError('BingX code '+str(body.get('code')))
+                    return body['data']
+                except TRANSIENT_NETWORK_ERRORS as exc:
+                    if attempt + 1 >= NETWORK_RETRY_LIMIT:
+                        log.error('REST_CONNECT_FAILED path=%s attempts=%d type=%s detail=%s',
+                                  path,NETWORK_RETRY_LIMIT,type(exc).__name__,str(exc)[:160])
+                        raise
+                    delay = min(NETWORK_RETRY_MAX_DELAY,2**attempt)
+                    log.warning('REST_CONNECT_RETRY path=%s attempt=%d/%d type=%s delay=%ss',
+                                path,attempt+1,NETWORK_RETRY_LIMIT,type(exc).__name__,delay)
+                    await asyncio.sleep(delay)
 
     async def universe(self):
         trad = await self.rest('/openApi/swap/v1/quote/tradingSchedule')
@@ -2066,15 +2089,27 @@ class Scanner:
             await asyncio.sleep(60)
 
     async def tg(self,method,payload):
-        async with self.http.post('https://api.telegram.org/bot'+self.token+'/'+method,json=payload) as resp:
+        endpoint = 'https://api.telegram.org/bot'+self.token+'/'+method
+        for attempt in range(NETWORK_RETRY_LIMIT):
             try:
-                body = await resp.json()
-            except (aiohttp.ContentTypeError,ValueError):
-                raise TelegramError(resp.status) from None
-            if not body.get('ok'):
-                raise TelegramError(int(body.get('error_code') or resp.status),
-                                    float(body.get('parameters',{}).get('retry_after',0)))
-            return body['result']
+                async with self.http.post(endpoint,json=payload) as resp:
+                    try:
+                        body = await resp.json()
+                    except (aiohttp.ContentTypeError,ValueError):
+                        raise TelegramError(resp.status) from None
+                    if not body.get('ok'):
+                        raise TelegramError(int(body.get('error_code') or resp.status),
+                                            float(body.get('parameters',{}).get('retry_after',0)))
+                    return body['result']
+            except TRANSIENT_NETWORK_ERRORS as exc:
+                if attempt + 1 >= NETWORK_RETRY_LIMIT:
+                    log.error('TELEGRAM_CONNECT_FAILED method=%s attempts=%d type=%s detail=%s',
+                              method,NETWORK_RETRY_LIMIT,type(exc).__name__,str(exc)[:160])
+                    raise
+                delay = min(NETWORK_RETRY_MAX_DELAY,2**attempt)
+                log.warning('TELEGRAM_CONNECT_RETRY method=%s attempt=%d/%d type=%s delay=%ss',
+                            method,attempt+1,NETWORK_RETRY_LIMIT,type(exc).__name__,delay)
+                await asyncio.sleep(delay)
 
     async def notify_trade(self,text):
         """Send execution state only to the private BOT chat."""
@@ -3027,6 +3062,8 @@ if __name__ == '__main__':
             asyncio.run(main(args))
         except Exception as e:
             # Never print an exception traceback containing a Bot API URL/token.
-            log.error('FATAL type=%s code=%s',type(e).__name__,getattr(e,'code','-'))
+            detail = str(e)[:160] if isinstance(e,TRANSIENT_NETWORK_ERRORS) else ''
+            log.error('FATAL type=%s code=%s detail=%s',
+                      type(e).__name__,getattr(e,'code','-'),detail)
             raise SystemExit(1) from None
 
