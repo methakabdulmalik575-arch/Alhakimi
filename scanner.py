@@ -35,6 +35,10 @@ WS = 'wss://open-api-swap.bingx.com/swap-market'
 VERSION = '1.5.2'
 NETWORK_RETRY_LIMIT = 5
 NETWORK_RETRY_MAX_DELAY = 30
+# Pre-order checks may be repeated after a temporary private-API failure.
+# The order-creation request itself is deliberately never retried.
+TRADE_PREFLIGHT_RETRY_LIMIT = 5
+TRADE_PREFLIGHT_MAX_DELAY = 16
 # Connection failures are transport errors, not exchange/order decisions.
 # Retry only those errors; HTTP/API rejections must still surface normally.
 TRANSIENT_NETWORK_ERRORS = (
@@ -1280,32 +1284,43 @@ class BingXTradeExecutor:
             return data['order']
         return data if isinstance(data,dict) else {}
 
-    async def _private(self,method,path,params=None):
+    async def _private(self,method,path,params=None,retry=True):
         if not self.configured:
             raise RuntimeError('BingX private API credentials are missing')
-        values = {k:v for k,v in (params or {}).items() if v is not None}
-        values['timestamp'] = now_ms()
-        values['recvWindow'] = 5000
-        # BingX verifies the canonical parameter order. Sign the sorted
-        # parameters and send that exact same order; passing the original dict
-        # to aiohttp can otherwise reorder the query string and cause 100001.
-        ordered = sorted(values.items(), key=lambda item: item[0])
-        source = '&'.join(f'{key}={value}' for key,value in ordered)
-        signature = hmac.new(self.secret.encode(),source.encode(),hashlib.sha256).hexdigest()
-        request_params = ordered + [('signature',signature)]
-        try:
-            async with self.http.request(method,self.base_url+path,
-                                         params=request_params,
-                                         headers={'X-BX-APIKEY':self.api_key}) as resp:
-                body = await resp.json()
-        except (aiohttp.ClientError,asyncio.TimeoutError,asyncio.IncompleteReadError):
-            raise
-        if str(body.get('code')) != '0':
-            raise BingXTradeError(body.get('code'),body.get('msg',''),body)
-        return body.get('data',{})
+        attempts = NETWORK_RETRY_LIMIT if retry else 1
+        for attempt in range(attempts):
+            values = {k:v for k,v in (params or {}).items() if v is not None}
+            values['timestamp'] = now_ms()
+            values['recvWindow'] = 5000
+            # BingX verifies the canonical parameter order. Sign the sorted
+            # parameters and send that exact same order; passing the original dict
+            # to aiohttp can otherwise reorder the query string and cause 100001.
+            ordered = sorted(values.items(), key=lambda item: item[0])
+            source = '&'.join(f'{key}={value}' for key,value in ordered)
+            signature = hmac.new(self.secret.encode(),source.encode(),hashlib.sha256).hexdigest()
+            request_params = ordered + [('signature',signature)]
+            try:
+                async with self.http.request(method,self.base_url+path,
+                                             params=request_params,
+                                             headers={'X-BX-APIKEY':self.api_key}) as resp:
+                    body = await resp.json()
+            except TRANSIENT_NETWORK_ERRORS as exc:
+                if attempt + 1 >= attempts:
+                    log.error('BINGX_PRIVATE_CONNECT_FAILED method=%s path=%s attempts=%d retry=%s type=%s detail=%s',
+                              method,path,attempts,retry,type(exc).__name__,str(exc)[:160])
+                    raise
+                delay = min(NETWORK_RETRY_MAX_DELAY,2**attempt)
+                log.warning('BINGX_PRIVATE_CONNECT_RETRY method=%s path=%s attempt=%d/%d delay=%ss',
+                            method,path,attempt+1,attempts,delay)
+                await asyncio.sleep(delay)
+                continue
+            if str(body.get('code')) != '0':
+                raise BingXTradeError(body.get('code'),body.get('msg',''),body)
+            return body.get('data',{})
+        raise RuntimeError('BingX private request exhausted')
 
-    async def _positions(self):
-        data = await self._private('GET',TRADE_POSITIONS_PATH,{'currency':'USDT'})
+    async def _positions(self,retry=True):
+        data = await self._private('GET',TRADE_POSITIONS_PATH,{'currency':'USDT'},retry=retry)
         if isinstance(data,dict):
             data = data.get('positions',data.get('data',[]))
         return data if isinstance(data,list) else []
@@ -1335,28 +1350,102 @@ class BingXTradeExecutor:
             self.rules[symbol] = row
         return self.rules[symbol]
 
-    async def _leverage(self,symbol,direction):
-        data = await self._private('GET',TRADE_LEVERAGE_PATH,{'symbol':symbol})
+    async def _leverage(self,symbol,direction,retry=True):
+        data = await self._private('GET',TRADE_LEVERAGE_PATH,{'symbol':symbol},retry=retry)
         key = 'maxLongLeverage' if direction == 'LONG' else 'maxShortLeverage'
         maximum = int(data.get(key) or 0)
         if maximum <= 0:
             raise BingXTradeError('NO_LEVERAGE',f'No maximum leverage returned for {symbol}')
         return min(self.leverage_cap,maximum)
 
-    async def _ensure_margin(self,symbol):
-        current = await self._private('GET',TRADE_MARGIN_PATH,{'symbol':symbol})
+    async def _ensure_margin(self,symbol,retry=True):
+        current = await self._private('GET',TRADE_MARGIN_PATH,{'symbol':symbol},retry=retry)
         current_type = str(current.get('marginType','')).upper() if isinstance(current,dict) else ''
         if current_type != self.margin_type:
             await self._private('POST',TRADE_MARGIN_PATH,
-                                {'symbol':symbol,'marginType':self.margin_type})
+                                {'symbol':symbol,'marginType':self.margin_type},retry=retry)
 
-    async def _ensure_leverage(self,symbol,direction,leverage):
+    async def _ensure_leverage(self,symbol,direction,leverage,retry=True):
         if self.dual_side is None:
-            mode = await self._private('GET',TRADE_POSITION_MODE_PATH,{})
+            mode = await self._private('GET',TRADE_POSITION_MODE_PATH,{},retry=retry)
             self.dual_side = bool(mode.get('dualSidePosition')) if isinstance(mode,dict) else False
         side = direction if self.dual_side else 'BOTH'
         await self._private('POST',TRADE_LEVERAGE_PATH,
-                            {'symbol':symbol,'side':side,'leverage':leverage})
+                            {'symbol':symbol,'side':side,'leverage':leverage},retry=retry)
+
+    async def _trade_slot_check(self,symbol):
+        """Read BingX positions immediately before a trade-preflight step."""
+        positions = await self._positions(retry=False)
+        _,_,manual,bot_slots = await self._sync_position_ownership(positions)
+        if symbol in manual:
+            return {
+                'status':'manual_position_conflict',
+                'message':f'⏭ Skipped {symbol}: manual position exists; it is not counted in bot slots'
+            }
+        if symbol in bot_slots:
+            return {
+                'status':'existing_bot_position',
+                'message':f'⏭ Skipped {symbol}: existing bot position/order'
+            }
+        if len(bot_slots) >= self.max_open_symbols:
+            return {
+                'status':'max_open_symbols',
+                'message':f'⛔ Skipped {symbol}: bot maximum of {self.max_open_symbols} symbols reached'
+            }
+        return {'status':'ready'}
+
+    async def _prepare_trade(self,symbol,direction,entry_price):
+        """Run one complete, non-ordering preflight attempt.
+
+        Every attempt starts with a fresh position read.  The order POST is
+        intentionally outside this method so it can remain single-shot.
+        """
+        slot = await self._trade_slot_check(symbol)
+        if slot['status'] != 'ready':
+            return slot
+
+        contract = await self._contract(symbol)
+        if str(contract.get('status')) != '1' or str(contract.get('apiStateOpen')).lower() != 'true':
+            return {
+                'status':'contract_closed',
+                'message':f'⛔ Skipped {symbol}: opening is not allowed by BingX'
+            }
+
+        leverage = await self._leverage(symbol,direction,retry=False)
+        await self._ensure_margin(symbol,retry=False)
+        await self._ensure_leverage(symbol,direction,leverage,retry=False)
+
+        # A manual or bot position could have appeared while the contract and
+        # account settings were being checked. Re-read before calculating and
+        # reserving the order.
+        slot = await self._trade_slot_check(symbol)
+        if slot['status'] != 'ready':
+            return slot
+
+        price = Decimal(str(entry_price))
+        min_quantity = Decimal(str(contract.get('tradeMinQuantity') or '0'))
+        min_usdt = Decimal(str(contract.get('tradeMinUSDT') or contract.get('tradeMinLimit') or '0'))
+        try:
+            quantity = trade_quantity(self.max_margin,leverage,price,
+                                      int(contract.get('quantityPrecision') or 0),
+                                      min_quantity,min_usdt)
+            tp_price = trade_take_profit(price,quantity,self.max_margin,
+                                         self.tp_margin_pct,direction,
+                                         int(contract.get('pricePrecision') or 0))
+        except ValueError as exc:
+            log.info('TRADE_MINIMUM_REJECT %s detail=%s',symbol,str(exc)[:120])
+            return {
+                'status':'below_exchange_minimum',
+                'message':f'⛔ Skipped {symbol}: 0.51 USDT margin is below BingX minimum or precision rules'
+            }
+        return {
+            'status':'ready',
+            'contract':contract,
+            'leverage':leverage,
+            'price':price,
+            'quantity':quantity,
+            'tp_price':tp_price
+        }
 
     async def startup_check(self):
         self.validate_config()
@@ -1380,41 +1469,41 @@ class BingXTradeExecutor:
             await self.scanner.notify_trade(f'⏸ Trading paused; skipped {symbol} {direction}')
             return {'status':'paused'}
         async with self.lock:
-            positions = await self._positions()
-            current,bot_active,manual,bot_slots = await self._sync_position_ownership(positions)
-            if symbol in manual:
-                await self.scanner.notify_trade(
-                    f'⏭ Skipped {symbol}: manual position exists; it is not counted in bot slots')
-                return {'status':'manual_position_conflict'}
-            if symbol in bot_slots:
-                await self.scanner.notify_trade(f'⏭ Skipped {symbol}: existing bot position/order')
-                return {'status':'existing_bot_position'}
-            if len(bot_slots) >= self.max_open_symbols:
-                await self.scanner.notify_trade(
-                    f'⛔ Skipped {symbol}: bot maximum of {self.max_open_symbols} symbols reached')
-                return {'status':'max_open_symbols'}
-            contract = await self._contract(symbol)
-            if str(contract.get('status')) != '1' or str(contract.get('apiStateOpen')).lower() != 'true':
-                await self.scanner.notify_trade(f'⛔ Skipped {symbol}: opening is not allowed by BingX')
-                return {'status':'contract_closed'}
-            leverage = await self._leverage(symbol,direction)
-            await self._ensure_margin(symbol)
-            await self._ensure_leverage(symbol,direction,leverage)
-            price = Decimal(str(entry_price))
-            min_quantity = Decimal(str(contract.get('tradeMinQuantity') or '0'))
-            min_usdt = Decimal(str(contract.get('tradeMinUSDT') or contract.get('tradeMinLimit') or '0'))
-            try:
-                quantity = trade_quantity(self.max_margin,leverage,price,
-                                          int(contract.get('quantityPrecision') or 0),
-                                          min_quantity,min_usdt)
-                tp_price = trade_take_profit(price,quantity,self.max_margin,
-                                             self.tp_margin_pct,direction,
-                                             int(contract.get('pricePrecision') or 0))
-            except ValueError as exc:
-                await self.scanner.notify_trade(
-                    f'⛔ Skipped {symbol}: 0.51 USDT margin is below BingX minimum or precision rules')
-                log.info('TRADE_MINIMUM_REJECT %s detail=%s',symbol,str(exc)[:120])
-                return {'status':'below_exchange_minimum'}
+            prepared = None
+            for attempt in range(TRADE_PREFLIGHT_RETRY_LIMIT):
+                try:
+                    prepared = await self._prepare_trade(symbol,direction,entry_price)
+                except TRANSIENT_NETWORK_ERRORS as exc:
+                    if attempt + 1 < TRADE_PREFLIGHT_RETRY_LIMIT:
+                        delay = min(TRADE_PREFLIGHT_MAX_DELAY,2**attempt)
+                        log.warning(
+                            'TRADE_PREFLIGHT_RETRY symbol=%s attempt=%d/%d type=%s delay=%ss',
+                            symbol,attempt+1,TRADE_PREFLIGHT_RETRY_LIMIT,type(exc).__name__,delay)
+                        await asyncio.sleep(delay)
+                        continue
+                    log.error(
+                        'TRADE_PREFLIGHT_FAILED symbol=%s attempts=%d type=%s detail=%s',
+                        symbol,TRADE_PREFLIGHT_RETRY_LIMIT,type(exc).__name__,str(exc)[:160])
+                    await self.scanner.notify_trade(
+                        f'⚠️ {symbol}: trade was not opened; BingX pre-trade connection failed '
+                        f'after {TRADE_PREFLIGHT_RETRY_LIMIT} attempts.')
+                    return {'status':'preflight_network_failed'}
+                except BingXTradeError as exc:
+                    await self.scanner.notify_trade(
+                        f'❌ {symbol}: BingX pre-trade check rejected: {exc.code} {exc.message}')
+                    return {'status':'preflight_rejected','code':exc.code}
+
+                if prepared.get('status') != 'ready':
+                    await self.scanner.notify_trade(prepared['message'])
+                    return {'status':prepared['status']}
+                break
+
+            if not prepared or prepared.get('status') != 'ready':
+                return {'status':'preflight_failed'}
+            leverage = prepared['leverage']
+            price = prepared['price']
+            quantity = prepared['quantity']
+            tp_price = prepared['tp_price']
             client_id = trade_client_order_id(signal_id)
             if not self.store.reserve_trade_order(signal_id,symbol,direction,client_id,
                                                   quantity,price,leverage,tp_price,stamp):
@@ -1434,7 +1523,10 @@ class BingXTradeExecutor:
             }
             self.store.update_trade_order(signal_id,'submitting',stamp=now_ms())
             try:
-                data = await self._private('POST',TRADE_ORDER_PATH,params)
+                # This is the only opening-order submission. If its response
+                # is uncertain, the caller records UNKNOWN and reconciles by
+                # clientOrderId; it is never retried automatically.
+                data = await self._private('POST',TRADE_ORDER_PATH,params,retry=False)
                 order = self._order_object(data)
                 # Always reconcile the returned order; never treat a transport
                 # response alone as proof of a fill.
@@ -1447,7 +1539,7 @@ class BingXTradeExecutor:
                     await self.scanner.notify_trade(
                         f'⚠️ {symbol} order sent but status is UNKNOWN. No retry was made. ID: {client_id}')
                     return {'status':'unknown','client_order_id':client_id}
-            except (aiohttp.ClientError,asyncio.TimeoutError,asyncio.IncompleteReadError) as exc:
+            except TRANSIENT_NETWORK_ERRORS as exc:
                 self.store.update_trade_order(signal_id,'unknown',error=type(exc).__name__)
                 await self.scanner.notify_trade(
                     f'⚠️ {symbol} network uncertainty. Order was NOT resent. Reconciliation ID: {client_id}')
