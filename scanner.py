@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - the workflow installs Pillow
 
 API = 'https://open-api.bingx.com'
 WS = 'wss://open-api-swap.bingx.com/swap-market'
-VERSION = '1.5.2'
+VERSION = '1.5.3'
 NETWORK_RETRY_LIMIT = 5
 NETWORK_RETRY_MAX_DELAY = 30
 # Pre-order checks may be repeated after a temporary private-API failure.
@@ -824,6 +824,9 @@ class Store:
                 self.lock.close()
                 raise RuntimeError('STATE_ALREADY_IN_USE') from None
             filename = str(p)
+        # Keep the resolved path so housekeeping can use a short-lived
+        # connection. A locked cleanup must never stop the live scanner.
+        self.filename = filename
         self.db = sqlite3.connect(filename,timeout=5)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA synchronous=FULL')
@@ -845,12 +848,15 @@ class Store:
           media_state TEXT NOT NULL DEFAULT 'not_sent',
           PRIMARY KEY(id,chat));
         CREATE INDEX IF NOT EXISTS outbox_due ON outbox(chat,state,due,stamp);
+        CREATE INDEX IF NOT EXISTS outbox_stamp_state ON outbox(state,stamp);
+        CREATE INDEX IF NOT EXISTS signals_stamp ON signals(stamp);
         ''')
 
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS performance_candidates (
           id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
           entry TEXT NOT NULL, timeframe TEXT NOT NULL, stamp INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS performance_candidates_stamp ON performance_candidates(stamp);
         CREATE TABLE IF NOT EXISTS performance_tracking (
           id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
           entry TEXT NOT NULL, timeframe TEXT NOT NULL, accepted INTEGER NOT NULL,
@@ -1203,14 +1209,42 @@ class Store:
                             (now_ms()+int(delay*1000),key,chat))
 
     def prune(self,ttl):
-        with self.db:
-            cur = self.db.execute("UPDATE outbox SET state='expired' WHERE state='pending' AND stamp<?",(now_ms()-ttl,))
-            expired = cur.rowcount
-            cutoff = now_ms()-7*24*H
-            self.db.execute("DELETE FROM outbox WHERE state!='pending' AND stamp<?",(cutoff,))
-            self.db.execute('DELETE FROM signals WHERE stamp<? AND NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.id=signals.id)',(cutoff,))
-            self.db.execute("DELETE FROM performance_candidates WHERE stamp<? AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id=performance_candidates.id AND o.label='BOT' AND o.state='pending')",(cutoff,))
-        return expired
+        # Housekeeping is optional. Use a short-lived connection with bounded
+        # batches so a locked or large SQLite table cannot freeze the asyncio
+        # event loop that drives WebSocket monitoring and trading.
+        db = self.db
+        close = False
+        if self.filename != ':memory:':
+            try:
+                db = sqlite3.connect(self.filename,timeout=1)
+                db.execute('PRAGMA busy_timeout=1000')
+                close = True
+            except sqlite3.Error as exc:
+                log.warning('PRUNE_SKIPPED type=%s detail=%s',type(exc).__name__,str(exc)[:120])
+                return 0
+        try:
+            with db:
+                cur = db.execute("""UPDATE outbox SET state='expired'
+                    WHERE rowid IN (SELECT rowid FROM outbox
+                    WHERE state='pending' AND stamp<? LIMIT 1000)""",(now_ms()-ttl,))
+                expired = cur.rowcount
+                cutoff = now_ms()-7*24*H
+                db.execute("""DELETE FROM outbox WHERE rowid IN
+                    (SELECT rowid FROM outbox WHERE state!='pending' AND stamp<? LIMIT 1000)""",(cutoff,))
+                db.execute('''DELETE FROM signals WHERE rowid IN
+                    (SELECT s.rowid FROM signals s WHERE s.stamp<?
+                     AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.id=s.id) LIMIT 1000)''',(cutoff,))
+                db.execute("""DELETE FROM performance_candidates WHERE rowid IN
+                    (SELECT p.rowid FROM performance_candidates p WHERE p.stamp<?
+                     AND NOT EXISTS (SELECT 1 FROM outbox o
+                       WHERE o.id=p.id AND o.label='BOT' AND o.state='pending') LIMIT 1000)""",(cutoff,))
+            return expired
+        except sqlite3.Error as exc:
+            log.warning('PRUNE_SKIPPED type=%s detail=%s',type(exc).__name__,str(exc)[:120])
+            return 0
+        finally:
+            if close:
+                db.close()
 
     def pending(self):
         return self.db.execute("SELECT count(*) FROM outbox WHERE state='pending'").fetchone()[0]
@@ -1661,9 +1695,24 @@ class Scanner:
         self.trade_executor = BingXTradeExecutor(self)
         self.control_task = None
         self.trade_reconcile_task = None
+        heartbeat = os.getenv('SCANNER_HEARTBEAT','').strip()
+        self.heartbeat_path = Path(heartbeat) if heartbeat else None
+        if self.heartbeat_path:
+            self.heartbeat_path.parent.mkdir(parents=True,exist_ok=True)
 
     def storage_symbol(self,s):
         return s if self.parent is None else f'{self.timeframe}:{s}'
+
+    def write_heartbeat(self,marker='alive'):
+        """Publish a cheap liveness marker for the workflow watchdog."""
+        if self.heartbeat_path is None or self.parent is not None:
+            return
+        tmp = self.heartbeat_path.with_name(self.heartbeat_path.name+'.tmp')
+        try:
+            tmp.write_text(f'{now_ms()} {marker}\n',encoding='ascii')
+            os.replace(tmp,self.heartbeat_path)
+        except OSError as exc:
+            log.warning('HEARTBEAT_WRITE_ERROR type=%s detail=%s',type(exc).__name__,str(exc)[:120])
 
     def boundary(self,s,stamp=None):
         if self.timeframe == '1h' and stamp is None:
@@ -1834,6 +1883,17 @@ class Scanner:
                 # A live WS rollover may have made the history request obsolete.
                 if st.ready and st.rows and st.rows[-1][0] == self.boundary(s)-self.period:
                     st.pending = False
+                    continue
+                # BingX code 100410 is a symbol/timeframe data rejection seen
+                # on some daily-history requests. Retrying it repeatedly only
+                # wastes the shared REST slot; the 1D overlay can safely skip
+                # that symbol while the 1H scanner continues.
+                if self.timeframe == '1d' and 'BingX code 100410' in str(e):
+                    st.ready = False
+                    st.pending = False
+                    st.quarantine = True
+                    self.history_short.add(s)
+                    log.warning('FRAME_1D_SKIP %s reason=BINGX_CODE_100410',s)
                     continue
                 st.ready = False
                 st.failures += 1
@@ -2533,8 +2593,12 @@ class Scanner:
             await asyncio.sleep(3 if label=='VIP' else 1)
 
     async def monitor(self):
-        last_report = last_prune = 0.
+        last_report = last_prune = last_heartbeat = 0.
         while True:
+            m = time.monotonic()
+            if m-last_heartbeat >= 10:
+                self.write_heartbeat('monitor')
+                last_heartbeat = m
             h = hour()
             for s,st in self.states.items():
                 if st.quarantine:
@@ -2591,10 +2655,18 @@ class Scanner:
                         self.good_since = None
             if m-last_prune >= 60:
                 last_prune = m
-                expired = self.store.prune(self.ttl)
-                if expired:
-                    self.stats['expired'] += expired
-                    log.warning('ALERT_EXPIRED count=%d',expired)
+                log.info('PRUNE_START')
+                try:
+                    expired = self.store.prune(self.ttl)
+                except Exception as exc:
+                    # Housekeeping must never terminate market monitoring.
+                    log.error('PRUNE_ERROR type=%s detail=%s',type(exc).__name__,str(exc)[:120])
+                    expired = 0
+                else:
+                    log.info('PRUNE_END expired=%d',expired)
+                    if expired:
+                        self.stats['expired'] += expired
+                        log.warning('ALERT_EXPIRED count=%d',expired)
             await asyncio.sleep(.25)
 
     async def frame_monitor(self):
@@ -2674,6 +2746,7 @@ class Scanner:
 
     async def run(self,stop):
         self.trade_executor.validate_config()
+        self.write_heartbeat('run_start')
         if self.trade_executor.enabled:
             # Verify private API access before any market scan can create a
             # signal, then expose the emergency controls before trading starts.
