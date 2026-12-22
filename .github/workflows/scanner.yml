@@ -337,6 +337,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+          SCANNER_HEARTBEAT: ${{ runner.temp }}/scanner-heartbeat
         run: |
           set -euo pipefail
           umask 077
@@ -355,10 +356,39 @@ jobs:
             echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
           fi
           echo "SESSION_MODE=$TEST_MODE SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          live_log="$RUNNER_TEMP/live.log"
+          heartbeat="$RUNNER_TEMP/scanner-heartbeat"
+          rm -f "$live_log" "$heartbeat"
           set +e
-          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
-          codes=("${PIPESTATUS[@]}")
+          start_watchdog_s=$(date +%s)
+          setsid timeout --kill-after=30s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
+          runner_pid=$!
+          watchdog_failed=0
+          while kill -0 "$runner_pid" 2>/dev/null; do
+            sleep 30
+            now_watchdog_s=$(date +%s)
+            if [[ -f "$heartbeat" ]]; then
+              heartbeat_age=$((now_watchdog_s-$(stat -c %Y "$heartbeat")))
+            else
+              heartbeat_age=$((now_watchdog_s-start_watchdog_s))
+            fi
+            if (( heartbeat_age >= 300 )); then
+              echo "FAIL: scanner heartbeat stale for ${heartbeat_age}s"
+              kill -TERM -- "-$runner_pid" 2>/dev/null || kill -TERM "$runner_pid" 2>/dev/null || true
+              sleep 5
+              kill -KILL -- "-$runner_pid" 2>/dev/null || true
+              watchdog_failed=1
+              break
+            fi
+          done
+          wait "$runner_pid"
+          scanner_code=$?
           set -e
+          if (( watchdog_failed )); then
+            echo 'FAIL: scanner watchdog stopped an unresponsive session'
+            exit 1
+          fi
+          [[ "$scanner_code" == 124 ]] || { echo "FAIL: Scanner stopped early or log failed (exit=$scanner_code)"; exit 1; }
           end_ms=$(date +%s%3N)
           printf '%s' "$end_ms" > "$RUNNER_TEMP/session-end-ms"
           [[ "${codes[1]}" == 0 && "${codes[0]}" == 124 ]] || { echo 'FAIL: Scanner stopped early or log failed'; exit 1; }
@@ -491,6 +521,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+          SCANNER_HEARTBEAT: ${{ runner.temp }}/scanner-heartbeat
         run: |
           set -euo pipefail
           umask 077
@@ -512,10 +543,39 @@ jobs:
             echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
           fi
           echo "SESSION_MODE=$TEST_MODE SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          live_log="$RUNNER_TEMP/live.log"
+          heartbeat="$RUNNER_TEMP/scanner-heartbeat"
+          rm -f "$live_log" "$heartbeat"
           set +e
-          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
-          codes=("${PIPESTATUS[@]}")
+          start_watchdog_s=$(date +%s)
+          setsid timeout --kill-after=30s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
+          runner_pid=$!
+          watchdog_failed=0
+          while kill -0 "$runner_pid" 2>/dev/null; do
+            sleep 30
+            now_watchdog_s=$(date +%s)
+            if [[ -f "$heartbeat" ]]; then
+              heartbeat_age=$((now_watchdog_s-$(stat -c %Y "$heartbeat")))
+            else
+              heartbeat_age=$((now_watchdog_s-start_watchdog_s))
+            fi
+            if (( heartbeat_age >= 300 )); then
+              echo "FAIL: scanner heartbeat stale for ${heartbeat_age}s"
+              kill -TERM -- "-$runner_pid" 2>/dev/null || kill -TERM "$runner_pid" 2>/dev/null || true
+              sleep 5
+              kill -KILL -- "-$runner_pid" 2>/dev/null || true
+              watchdog_failed=1
+              break
+            fi
+          done
+          wait "$runner_pid"
+          scanner_code=$?
           set -e
+          if (( watchdog_failed )); then
+            echo 'FAIL: scanner watchdog stopped an unresponsive session'
+            exit 1
+          fi
+          [[ "$scanner_code" == 124 ]] || { echo "FAIL: Scanner stopped early or log failed (exit=$scanner_code)"; exit 1; }
           end_ms=$(date +%s%3N)
           printf '%s' "$end_ms" > "$RUNNER_TEMP/session-end-ms"
           [[ "${codes[1]}" == 0 && "${codes[0]}" == 124 ]] || { echo 'FAIL: Scanner stopped early or log failed'; exit 1; }
@@ -653,6 +713,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+          SCANNER_HEARTBEAT: ${{ runner.temp }}/scanner-heartbeat
         run: |
           set -euo pipefail
           umask 077
@@ -674,10 +735,39 @@ jobs:
             echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
           fi
           echo "SESSION_MODE=$TEST_MODE SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          live_log="$RUNNER_TEMP/live.log"
+          heartbeat="$RUNNER_TEMP/scanner-heartbeat"
+          rm -f "$live_log" "$heartbeat"
           set +e
-          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
-          codes=("${PIPESTATUS[@]}")
+          start_watchdog_s=$(date +%s)
+          setsid timeout --kill-after=30s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
+          runner_pid=$!
+          watchdog_failed=0
+          while kill -0 "$runner_pid" 2>/dev/null; do
+            sleep 30
+            now_watchdog_s=$(date +%s)
+            if [[ -f "$heartbeat" ]]; then
+              heartbeat_age=$((now_watchdog_s-$(stat -c %Y "$heartbeat")))
+            else
+              heartbeat_age=$((now_watchdog_s-start_watchdog_s))
+            fi
+            if (( heartbeat_age >= 300 )); then
+              echo "FAIL: scanner heartbeat stale for ${heartbeat_age}s"
+              kill -TERM -- "-$runner_pid" 2>/dev/null || kill -TERM "$runner_pid" 2>/dev/null || true
+              sleep 5
+              kill -KILL -- "-$runner_pid" 2>/dev/null || true
+              watchdog_failed=1
+              break
+            fi
+          done
+          wait "$runner_pid"
+          scanner_code=$?
           set -e
+          if (( watchdog_failed )); then
+            echo 'FAIL: scanner watchdog stopped an unresponsive session'
+            exit 1
+          fi
+          [[ "$scanner_code" == 124 ]] || { echo "FAIL: Scanner stopped early or log failed (exit=$scanner_code)"; exit 1; }
           end_ms=$(date +%s%3N)
           printf '%s' "$end_ms" > "$RUNNER_TEMP/session-end-ms"
           [[ "${codes[1]}" == 0 && "${codes[0]}" == 124 ]] || { echo 'FAIL: Scanner stopped early or log failed'; exit 1; }
@@ -815,6 +905,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+          SCANNER_HEARTBEAT: ${{ runner.temp }}/scanner-heartbeat
         run: |
           set -euo pipefail
           umask 077
@@ -836,10 +927,39 @@ jobs:
             echo "HANDOFF_PROCESS_GAP_MS=$((start_ms-previous))"
           fi
           echo "SESSION_MODE=$TEST_MODE SESSION=$SESSION LIVE_MARKET_ALERT_TEST_STARTED duration=354m"
+          live_log="$RUNNER_TEMP/live.log"
+          heartbeat="$RUNNER_TEMP/scanner-heartbeat"
+          rm -f "$live_log" "$heartbeat"
           set +e
-          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee "$RUNNER_TEMP/live.log"
-          codes=("${PIPESTATUS[@]}")
+          start_watchdog_s=$(date +%s)
+          setsid timeout --kill-after=30s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
+          runner_pid=$!
+          watchdog_failed=0
+          while kill -0 "$runner_pid" 2>/dev/null; do
+            sleep 30
+            now_watchdog_s=$(date +%s)
+            if [[ -f "$heartbeat" ]]; then
+              heartbeat_age=$((now_watchdog_s-$(stat -c %Y "$heartbeat")))
+            else
+              heartbeat_age=$((now_watchdog_s-start_watchdog_s))
+            fi
+            if (( heartbeat_age >= 300 )); then
+              echo "FAIL: scanner heartbeat stale for ${heartbeat_age}s"
+              kill -TERM -- "-$runner_pid" 2>/dev/null || kill -TERM "$runner_pid" 2>/dev/null || true
+              sleep 5
+              kill -KILL -- "-$runner_pid" 2>/dev/null || true
+              watchdog_failed=1
+              break
+            fi
+          done
+          wait "$runner_pid"
+          scanner_code=$?
           set -e
+          if (( watchdog_failed )); then
+            echo 'FAIL: scanner watchdog stopped an unresponsive session'
+            exit 1
+          fi
+          [[ "$scanner_code" == 124 ]] || { echo "FAIL: Scanner stopped early or log failed (exit=$scanner_code)"; exit 1; }
           end_ms=$(date +%s%3N)
           printf '%s' "$end_ms" > "$RUNNER_TEMP/session-end-ms"
           [[ "${codes[1]}" == 0 && "${codes[0]}" == 124 ]] || { echo 'FAIL: Scanner stopped early or log failed'; exit 1; }
@@ -876,3 +996,4 @@ jobs:
                   print('INCOMPLETE: some reported values are N/A; see report')
           print('External BingX RSI parity and zero-loss acceptance remain unproven')
           PYREPORT
+
