@@ -1,9 +1,11 @@
-"""Alhakimi100 V1.5.2 — BingX RSI-6 alerts; no order execution.
+"""Alhakimi100 V1.5.2 — BingX RSI-6 alerts with guarded optional execution.
 Continuous mode requires a persistent Linux host and a private state directory.
 """
 import argparse
 import asyncio
 import gzip
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -16,7 +18,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal, localcontext
+from decimal import Decimal, ROUND_DOWN, ROUND_UP, localcontext
 from pathlib import Path
 
 import aiohttp
@@ -57,6 +59,91 @@ SAMPLE = os.getenv('SCAN_SAMPLE', '0') == '1'
 EXCLUDED = {s+'-USDT' for s in 'ICEBERG NAIWA BTR CLANKER ALM AWE SWARMS STRN'.split()}
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
 log = logging.getLogger('Alhakimi100')
+
+
+LIVE_API_URLS = {'https://open-api.bingx.com', 'https://open-api-vst.bingx.com'}
+TRADE_ORDER_PATH = '/openApi/swap/v2/trade/order'
+TRADE_ORDER_DETAILS_PATH = '/openApi/swap/v2/trade/order'
+TRADE_POSITIONS_PATH = '/openApi/swap/v2/user/positions'
+TRADE_CONTRACTS_PATH = '/openApi/swap/v2/quote/contracts'
+TRADE_LEVERAGE_PATH = '/openApi/swap/v2/trade/leverage'
+TRADE_MARGIN_PATH = '/openApi/swap/v2/trade/marginType'
+TRADE_POSITION_MODE_PATH = '/openApi/swap/v1/positionSide/dual'
+TRADE_CLOSE_ALL_PATH = '/openApi/swap/v2/trade/closeAllPositions'
+TRADE_CANCEL_ALL_PATH = '/openApi/swap/v2/trade/allOpenOrders'
+
+
+def env_decimal(name, default):
+    try:
+        value = Decimal(os.getenv(name, str(default)))
+    except (ArithmeticError, TypeError, ValueError):
+        raise ValueError(f'invalid {name}') from None
+    if not value.is_finite() or value <= 0:
+        raise ValueError(f'invalid {name}')
+    return value
+
+
+def quantize_trade(value, places, rounding=ROUND_DOWN):
+    places = int(places)
+    if places < 0 or places > 18:
+        raise ValueError('invalid exchange precision')
+    quantum = Decimal(1).scaleb(-places)
+    return Decimal(value).quantize(quantum, rounding=rounding)
+
+
+def trade_quantity(margin, leverage, price, quantity_precision, min_quantity, min_usdt):
+    """Return a contract quantity only when exchange minimums are satisfied."""
+    margin, leverage, price = map(Decimal, (margin, leverage, price))
+    if not all(v.is_finite() and v > 0 for v in (margin, leverage, price)):
+        raise ValueError('invalid trade sizing')
+    raw = margin * leverage / price
+    quantity = quantize_trade(raw, quantity_precision, ROUND_DOWN)
+    notional = quantity * price
+    if quantity < Decimal(str(min_quantity)) or notional < Decimal(str(min_usdt)):
+        raise ValueError('trade below BingX minimum order')
+    return quantity
+
+
+def trade_take_profit(entry, quantity, margin, profit_percent, direction, price_precision):
+    """Convert profit-on-margin into a market TP trigger price."""
+    entry, quantity, margin = map(Decimal, (entry, quantity, margin))
+    profit_percent = Decimal(str(profit_percent)) / Decimal(100)
+    if not all(v.is_finite() and v > 0 for v in (entry, quantity, margin, profit_percent)):
+        raise ValueError('invalid take-profit sizing')
+    target_profit = margin * profit_percent
+    price_delta = target_profit / quantity
+    if direction == 'LONG':
+        return quantize_trade(entry + price_delta, price_precision, ROUND_UP)
+    if direction == 'SHORT':
+        return quantize_trade(entry - price_delta, price_precision, ROUND_DOWN)
+    raise ValueError('invalid trade direction')
+
+
+def trade_client_order_id(signal_id):
+    """Stable, <=40-character id used to reconcile an uncertain request."""
+    return 'ak' + hashlib.sha256(str(signal_id).encode()).hexdigest()[:30]
+
+
+def classify_trade_positions(positions, bot_position_symbols, inflight_symbols):
+    """Separate account positions from the bot's tracked positions.
+
+    BingX returns account-level positions, so manual positions are identified
+    only when their symbol is not currently owned or reserved by this bot.
+    A manual position on a symbol already used by the bot is intentionally not
+    treated as independent; the executor must never merge that symbol again.
+    """
+    current = set()
+    for position in positions or ():
+        try:
+            if abs(float(position.get('positionAmt') or 0)) > 0 and position.get('symbol'):
+                current.add(position['symbol'])
+        except (AttributeError,TypeError,ValueError):
+            continue
+    bot_active = current & set(bot_position_symbols)
+    inflight = set(inflight_symbols)
+    manual = current - bot_active - inflight
+    bot_slots = bot_active | inflight
+    return current,bot_active,manual,bot_slots
 
 
 def now_ms():
@@ -764,6 +851,19 @@ class Store:
           attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0,
           photo BLOB,
           PRIMARY KEY(batch,part,chat));
+        CREATE TABLE IF NOT EXISTS trade_orders (
+          signal_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
+          client_order_id TEXT NOT NULL UNIQUE, status TEXT NOT NULL,
+          order_id TEXT, quantity TEXT NOT NULL, entry_price TEXT NOT NULL,
+          leverage INTEGER NOT NULL, tp_price TEXT NOT NULL,
+          created INTEGER NOT NULL, updated INTEGER NOT NULL,
+          last_error TEXT);
+        CREATE INDEX IF NOT EXISTS trade_orders_status ON trade_orders(status,symbol);
+        CREATE TABLE IF NOT EXISTS trade_control (
+          key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS trade_position_state (
+          symbol TEXT PRIMARY KEY, direction TEXT, quantity TEXT,
+          active INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL);
         """)
         # Add the media columns when a pre-image SQLite state is being reused.
         # This is deliberately additive: no existing signal, candle, or RSI
@@ -784,6 +884,8 @@ class Store:
         # Telegram cannot guarantee exactly-once on an interrupted HTTP request.
         # Never blindly resend a report with an unknown delivery outcome.
         with self.db:
+            self.db.execute("INSERT OR IGNORE INTO trade_control VALUES('paused','0')")
+            self.db.execute("INSERT OR IGNORE INTO trade_control VALUES('telegram_update_offset','0')")
             self.db.execute("UPDATE performance_delivery SET state='unknown' WHERE state='sending'")
             # Migrate only unqueued legacy results. Keep already queued/sent
             # reports immutable, and never send an old pending VIP report.
@@ -803,6 +905,84 @@ class Store:
         self.db.close()
         if self.lock:
             self.lock.close()
+
+    def control_value(self,key,default='0'):
+        row = self.db.execute('SELECT value FROM trade_control WHERE key=?',(key,)).fetchone()
+        return row[0] if row else default
+
+    def set_control_value(self,key,value):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO trade_control(key,value) VALUES(?,?)',
+                            (key,str(value)))
+
+    def reserve_trade_order(self,signal_id,symbol,direction,client_order_id,quantity,
+                            entry_price,leverage,tp_price,stamp):
+        """Reserve once; an uncertain request is never submitted a second time."""
+        active = ('reserved','submitting','unknown','PENDING','NEW','PARTIALLYFILLED','FILLED')
+        with self.db:
+            if self.db.execute('SELECT 1 FROM trade_orders WHERE signal_id=?',(signal_id,)).fetchone():
+                return False
+            if self.db.execute('SELECT 1 FROM trade_orders WHERE symbol=? AND status IN (%s)' %
+                               ','.join('?'*len(active)),(symbol,*active)).fetchone():
+                return False
+            self.db.execute('''INSERT INTO trade_orders
+                (signal_id,symbol,direction,client_order_id,status,quantity,entry_price,
+                 leverage,tp_price,created,updated,last_error)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)''',
+                (signal_id,symbol,direction,client_order_id,'reserved',str(quantity),
+                 str(entry_price),int(leverage),str(tp_price),int(stamp),int(stamp)))
+        return True
+
+    def update_trade_order(self,signal_id,status,order_id=None,error=None,stamp=None):
+        with self.db:
+            self.db.execute('''UPDATE trade_orders SET status=?,order_id=COALESCE(?,order_id),
+                updated=?,last_error=? WHERE signal_id=?''',
+                (status,order_id,int(stamp or now_ms()),error,signal_id))
+
+    def trade_order_by_client(self,client_order_id):
+        return self.db.execute('SELECT * FROM trade_orders WHERE client_order_id=?',
+                               (client_order_id,)).fetchone()
+
+    def unknown_trade_orders(self):
+        return self.db.execute('''SELECT signal_id,symbol,direction,client_order_id,status
+            FROM trade_orders WHERE status IN
+            ('reserved','submitting','unknown','PENDING','NEW','PARTIALLYFILLED')
+            ORDER BY created''').fetchall()
+
+    def active_trade_order_count(self):
+        return self.db.execute("""SELECT count(DISTINCT symbol) FROM trade_orders
+            WHERE status IN ('reserved','submitting','unknown','PENDING','NEW','PARTIALLYFILLED')""").fetchone()[0]
+
+    def trade_symbols_by_status(self,statuses):
+        statuses = tuple(statuses)
+        if not statuses:
+            return set()
+        return {row[0] for row in self.db.execute(
+            "SELECT DISTINCT symbol FROM trade_orders WHERE status IN (%s)" %
+            ','.join('?'*len(statuses)),statuses)}
+
+    def bot_position_symbols(self):
+        return {row[0] for row in self.db.execute(
+            "SELECT symbol FROM trade_position_state WHERE active=1")}
+
+    def bot_position_details(self):
+        return self.db.execute(
+            "SELECT symbol,direction,quantity FROM trade_position_state WHERE active=1"
+        ).fetchall()
+
+    def set_bot_position(self,symbol,active,direction=None,quantity=None,stamp=None):
+        with self.db:
+            if active:
+                self.db.execute('''INSERT OR REPLACE INTO trade_position_state
+                    (symbol,direction,quantity,active,updated) VALUES(?,?,?,?,?)''',
+                    (symbol,direction,str(quantity) if quantity is not None else None,1,
+                     int(stamp or now_ms())))
+            else:
+                self.db.execute('''INSERT OR REPLACE INTO trade_position_state
+                    (symbol,direction,quantity,active,updated)
+                    VALUES(?,?,?,?,?)''',
+                    (symbol,direction,str(quantity) if quantity is not None else None,0,
+                     int(stamp or now_ms())))
 
     def load(self,s,period=H):
         x = self.db.execute('SELECT rows_json,source FROM candles WHERE symbol=?',(s,)).fetchone()
@@ -1026,6 +1206,317 @@ class TelegramError(Exception):
         super().__init__(f'Telegram code {code}')
 
 
+class BingXTradeError(Exception):
+    def __init__(self,code,message='',body=None):
+        self.code,self.message,self.body = code,message,body
+        super().__init__(f'BingX code {code}: {message}')
+
+
+class BingXTradeExecutor:
+    """Guarded USDⓢ-M execution using only BingX's signed API.
+
+    The executor is inert unless LIVE_TRADING_ENABLED=1 and both API secrets
+    exist. Network ambiguity is reconciled by clientOrderId; it is never
+    resolved by blindly submitting the same order again.
+    """
+    # FILLED stays in the historical no-repeat set, but it is not counted as
+    # an open position: BingX positions remain the source of truth for that.
+    ACTIVE_STATUSES = {'reserved','submitting','unknown','PENDING','NEW','PARTIALLYFILLED','FILLED'}
+    OPEN_STATUSES = {'reserved','submitting','unknown','PENDING','NEW','PARTIALLYFILLED'}
+    MANUAL_ACCOUNT_MODE = 'SAME_ACCOUNT_MANUAL'
+
+    def __init__(self,scanner):
+        self.scanner = scanner
+        self.http = scanner.http
+        self.store = scanner.store
+        self.api_key = os.getenv('BINGX_API_KEY','').strip()
+        self.secret = os.getenv('BINGX_SECRET_KEY','').strip()
+        self.enabled = os.getenv('LIVE_TRADING_ENABLED','0').strip() == '1'
+        self.base_url = os.getenv('BINGX_API_URL',API).rstrip('/')
+        self.margin_type = os.getenv('TRADE_MARGIN_TYPE','CROSSED').upper()
+        self.max_margin = env_decimal('TRADE_MAX_MARGIN_USDT','0.51')
+        self.leverage_cap = int(env_decimal('TRADE_LEVERAGE_CAP','20'))
+        self.tp_margin_pct = env_decimal('TRADE_TP_MARGIN_PCT','50')
+        self.max_open_symbols = int(env_decimal('TRADE_MAX_OPEN_SYMBOLS','3'))
+        self.manual_account_mode = os.getenv(
+            'TRADE_MANUAL_ACCOUNT_MODE',self.MANUAL_ACCOUNT_MODE).upper()
+        self.rules = {}
+        self.dual_side = None
+        self.lock = asyncio.Lock()
+        if self.base_url not in LIVE_API_URLS:
+            raise ValueError('BINGX_API_URL must be an official BingX endpoint')
+        if self.margin_type not in ('CROSSED','ISOLATED'):
+            raise ValueError('TRADE_MARGIN_TYPE must be CROSSED or ISOLATED')
+        if self.manual_account_mode != self.MANUAL_ACCOUNT_MODE:
+            raise ValueError('TRADE_MANUAL_ACCOUNT_MODE must be SAME_ACCOUNT_MANUAL')
+
+    @property
+    def configured(self):
+        return bool(self.api_key and self.secret)
+
+    def validate_config(self):
+        if not self.enabled:
+            return
+        if not self.configured:
+            raise RuntimeError('LIVE_TRADING_ENABLED requires BINGX_API_KEY and BINGX_SECRET_KEY')
+        if not self.scanner.chats.get('BOT'):
+            raise RuntimeError('Live trading requires the private Telegram BOT destination')
+
+    @staticmethod
+    def _order_object(data):
+        if isinstance(data,dict) and isinstance(data.get('order'),dict):
+            return data['order']
+        return data if isinstance(data,dict) else {}
+
+    async def _private(self,method,path,params=None):
+        if not self.configured:
+            raise RuntimeError('BingX private API credentials are missing')
+        values = {k:v for k,v in (params or {}).items() if v is not None}
+        values['timestamp'] = now_ms()
+        values['recvWindow'] = 5000
+        source = '&'.join(f'{k}={values[k]}' for k in sorted(values))
+        values['signature'] = hmac.new(self.secret.encode(),source.encode(),hashlib.sha256).hexdigest()
+        try:
+            async with self.http.request(method,self.base_url+path,
+                                         params=values,
+                                         headers={'X-BX-APIKEY':self.api_key}) as resp:
+                body = await resp.json()
+        except (aiohttp.ClientError,asyncio.TimeoutError,asyncio.IncompleteReadError):
+            raise
+        if str(body.get('code')) != '0':
+            raise BingXTradeError(body.get('code'),body.get('msg',''),body)
+        return body.get('data',{})
+
+    async def _positions(self):
+        data = await self._private('GET',TRADE_POSITIONS_PATH,{'currency':'USDT'})
+        if isinstance(data,dict):
+            data = data.get('positions',data.get('data',[]))
+        return data if isinstance(data,list) else []
+
+    async def _sync_position_ownership(self,positions):
+        """Refresh bot-owned positions without counting unrelated manual coins."""
+        active = self.store.bot_position_symbols()
+        inflight = self.store.trade_symbols_by_status(self.OPEN_STATUSES)
+        current,bot_active,manual,bot_slots = classify_trade_positions(
+            positions,active,inflight)
+        for symbol in active-current:
+            # The bot position has disappeared from BingX. Keep its order
+            # history for the no-repeat rule, but release the active slot.
+            self.store.set_bot_position(symbol,False,stamp=now_ms())
+        if active-current:
+            active = self.store.bot_position_symbols()
+            current,bot_active,manual,bot_slots = classify_trade_positions(
+                positions,active,inflight)
+        return current,bot_active,manual,bot_slots
+
+    async def _contract(self,symbol):
+        if symbol not in self.rules:
+            rows = await self.scanner.rest(TRADE_CONTRACTS_PATH,symbol=symbol)
+            row = next((x for x in rows if x.get('symbol') == symbol),None)
+            if not row:
+                raise BingXTradeError('NO_CONTRACT',f'No contract rules for {symbol}')
+            self.rules[symbol] = row
+        return self.rules[symbol]
+
+    async def _leverage(self,symbol,direction):
+        data = await self._private('GET',TRADE_LEVERAGE_PATH,{'symbol':symbol})
+        key = 'maxLongLeverage' if direction == 'LONG' else 'maxShortLeverage'
+        maximum = int(data.get(key) or 0)
+        if maximum <= 0:
+            raise BingXTradeError('NO_LEVERAGE',f'No maximum leverage returned for {symbol}')
+        return min(self.leverage_cap,maximum)
+
+    async def _ensure_margin(self,symbol):
+        current = await self._private('GET',TRADE_MARGIN_PATH,{'symbol':symbol})
+        current_type = str(current.get('marginType','')).upper() if isinstance(current,dict) else ''
+        if current_type != self.margin_type:
+            await self._private('POST',TRADE_MARGIN_PATH,
+                                {'symbol':symbol,'marginType':self.margin_type})
+
+    async def _ensure_leverage(self,symbol,direction,leverage):
+        if self.dual_side is None:
+            mode = await self._private('GET',TRADE_POSITION_MODE_PATH,{})
+            self.dual_side = bool(mode.get('dualSidePosition')) if isinstance(mode,dict) else False
+        side = direction if self.dual_side else 'BOTH'
+        await self._private('POST',TRADE_LEVERAGE_PATH,
+                            {'symbol':symbol,'side':side,'leverage':leverage})
+
+    async def startup_check(self):
+        self.validate_config()
+        if not self.enabled:
+            return
+        await self._private('GET',TRADE_POSITION_MODE_PATH,{})
+        await self._positions()
+        log.info('LIVE_TRADING_API_CHECK PASS margin=%s max_margin=%s leverage_cap=%dx tp_margin=%s%%',
+                 self.margin_type,self.max_margin,self.leverage_cap,self.tp_margin_pct)
+
+    async def _query_order(self,symbol,client_order_id):
+        return self._order_object(await self._private(
+            'GET',TRADE_ORDER_DETAILS_PATH,
+            {'symbol':symbol,'clientOrderId':client_order_id}))
+
+    async def execute_signal(self,signal_id,symbol,direction,entry_price,stamp):
+        if not self.enabled:
+            return {'status':'disabled'}
+        self.validate_config()
+        if self.store.control_value('paused') == '1':
+            await self.scanner.notify_trade(f'⏸ Trading paused; skipped {symbol} {direction}')
+            return {'status':'paused'}
+        async with self.lock:
+            positions = await self._positions()
+            current,bot_active,manual,bot_slots = await self._sync_position_ownership(positions)
+            if symbol in manual:
+                await self.scanner.notify_trade(
+                    f'⏭ Skipped {symbol}: manual position exists; it is not counted in bot slots')
+                return {'status':'manual_position_conflict'}
+            if symbol in bot_slots:
+                await self.scanner.notify_trade(f'⏭ Skipped {symbol}: existing bot position/order')
+                return {'status':'existing_bot_position'}
+            if len(bot_slots) >= self.max_open_symbols:
+                await self.scanner.notify_trade(
+                    f'⛔ Skipped {symbol}: bot maximum of {self.max_open_symbols} symbols reached')
+                return {'status':'max_open_symbols'}
+            contract = await self._contract(symbol)
+            if str(contract.get('status')) != '1' or str(contract.get('apiStateOpen')).lower() != 'true':
+                await self.scanner.notify_trade(f'⛔ Skipped {symbol}: opening is not allowed by BingX')
+                return {'status':'contract_closed'}
+            leverage = await self._leverage(symbol,direction)
+            await self._ensure_margin(symbol)
+            await self._ensure_leverage(symbol,direction,leverage)
+            price = Decimal(str(entry_price))
+            min_quantity = Decimal(str(contract.get('tradeMinQuantity') or '0'))
+            min_usdt = Decimal(str(contract.get('tradeMinUSDT') or contract.get('tradeMinLimit') or '0'))
+            try:
+                quantity = trade_quantity(self.max_margin,leverage,price,
+                                          int(contract.get('quantityPrecision') or 0),
+                                          min_quantity,min_usdt)
+                tp_price = trade_take_profit(price,quantity,self.max_margin,
+                                             self.tp_margin_pct,direction,
+                                             int(contract.get('pricePrecision') or 0))
+            except ValueError as exc:
+                await self.scanner.notify_trade(
+                    f'⛔ Skipped {symbol}: 0.51 USDT margin is below BingX minimum or precision rules')
+                log.info('TRADE_MINIMUM_REJECT %s detail=%s',symbol,str(exc)[:120])
+                return {'status':'below_exchange_minimum'}
+            client_id = trade_client_order_id(signal_id)
+            if not self.store.reserve_trade_order(signal_id,symbol,direction,client_id,
+                                                  quantity,price,leverage,tp_price,stamp):
+                log.info('TRADE_DUPLICATE_OR_ACTIVE %s',signal_id)
+                return {'status':'duplicate_or_active'}
+            side = 'BUY' if direction == 'LONG' else 'SELL'
+            position_side = direction if self.dual_side else 'BOTH'
+            take_profit = json.dumps({
+                'type':'TAKE_PROFIT_MARKET',
+                'stopPrice':float(tp_price),
+                'workingType':'MARK_PRICE'
+            },separators=(',',':'))
+            params = {
+                'symbol':symbol, 'side':side, 'positionSide':position_side,
+                'type':'MARKET', 'quantity':str(quantity),
+                'clientOrderId':client_id, 'takeProfit':take_profit
+            }
+            self.store.update_trade_order(signal_id,'submitting',stamp=now_ms())
+            try:
+                data = await self._private('POST',TRADE_ORDER_PATH,params)
+                order = self._order_object(data)
+                # Always reconcile the returned order; never treat a transport
+                # response alone as proof of a fill.
+                try:
+                    order = await self._query_order(symbol,client_id)
+                except (aiohttp.ClientError,asyncio.TimeoutError,BingXTradeError):
+                    self.store.update_trade_order(signal_id,'unknown',
+                                                  order_id=order.get('orderId'),
+                                                  error='order status could not be verified')
+                    await self.scanner.notify_trade(
+                        f'⚠️ {symbol} order sent but status is UNKNOWN. No retry was made. ID: {client_id}')
+                    return {'status':'unknown','client_order_id':client_id}
+            except (aiohttp.ClientError,asyncio.TimeoutError,asyncio.IncompleteReadError) as exc:
+                self.store.update_trade_order(signal_id,'unknown',error=type(exc).__name__)
+                await self.scanner.notify_trade(
+                    f'⚠️ {symbol} network uncertainty. Order was NOT resent. Reconciliation ID: {client_id}')
+                return {'status':'unknown','client_order_id':client_id}
+            except BingXTradeError as exc:
+                self.store.update_trade_order(signal_id,'failed',error=f'{exc.code}:{exc.message}')
+                await self.scanner.notify_trade(f'❌ {symbol} order rejected: {exc.code} {exc.message}')
+                return {'status':'failed','code':exc.code}
+            status = str(order.get('status') or 'UNKNOWN').upper()
+            if status not in {'NEW','PENDING','FILLED','PARTIALLYFILLED','CANCELLED','FAILED'}:
+                self.store.update_trade_order(signal_id,'unknown',
+                                              order_id=str(order.get('orderId') or ''),
+                                              error='unrecognized order status',stamp=now_ms())
+                await self.scanner.notify_trade(
+                    f'⚠️ {symbol} order status is UNKNOWN. No retry was made. ID: {client_id}')
+                return {'status':'unknown','client_order_id':client_id}
+            self.store.update_trade_order(signal_id,status,order_id=str(order.get('orderId') or ''),stamp=now_ms())
+            if status in {'FILLED','PARTIALLYFILLED'}:
+                self.store.set_bot_position(symbol,True,direction,quantity,now_ms())
+            elif status in {'CANCELLED','FAILED'}:
+                latest_positions = await self._positions()
+                current_positions,_,_,_ = await self._sync_position_ownership(latest_positions)
+                if symbol not in current_positions:
+                    self.store.set_bot_position(symbol,False,direction,quantity,now_ms())
+            icon = '✅' if status in {'NEW','PENDING','FILLED','PARTIALLYFILLED'} else '❌'
+            await self.scanner.notify_trade(
+                f'{icon} {symbol} {direction} {status}\nQty: {quantity}\nLeverage: {leverage}x\n'
+                f'TP target: {tp_price}\nOrder ID: {order.get("orderId",client_id)}')
+            return {'status':status,'order':order,'client_order_id':client_id}
+
+    async def reconcile_unknown(self):
+        if not self.enabled or not self.configured:
+            return
+        for signal_id,symbol,direction,client_id,status in self.store.unknown_trade_orders():
+            try:
+                order = await self._query_order(symbol,client_id)
+            except BingXTradeError as exc:
+                # A missing order is not permission to resubmit it. Keep it
+                # unknown until the operator verifies it from BingX.
+                log.warning('TRADE_RECONCILE_UNRESOLVED %s code=%s',client_id,exc.code)
+                continue
+            except (aiohttp.ClientError,asyncio.TimeoutError):
+                continue
+            new_status = str(order.get('status') or 'UNKNOWN').upper()
+            self.store.update_trade_order(signal_id,new_status,order_id=str(order.get('orderId') or ''),stamp=now_ms())
+            if new_status in {'FILLED','PARTIALLYFILLED'}:
+                row = self.store.trade_order_by_client(client_id)
+                if row:
+                    self.store.set_bot_position(symbol,True,row[2],row[6],now_ms())
+            elif new_status in {'CANCELLED','FAILED'}:
+                positions = await self._positions()
+                current,_,_,_ = await self._sync_position_ownership(positions)
+                if symbol not in current:
+                    self.store.set_bot_position(symbol,False,stamp=now_ms())
+            await self.scanner.notify_trade(f'🔎 Reconciled {symbol} {new_status}; no duplicate order sent')
+
+    async def status_text(self):
+        if not self.enabled or not self.configured:
+            return 'Trading executor is disabled or API credentials are missing.'
+        positions = await self._positions()
+        _,_,_,bot_slots = await self._sync_position_ownership(positions)
+        rows = [p for p in positions if p.get('symbol') in bot_slots]
+        if not rows:
+            return 'No open bot positions. Manual positions are excluded.'
+        return '\n'.join(
+            f'{p.get("symbol")} {p.get("positionSide")} qty={p.get("positionAmt")} '
+            f'entry={p.get("avgPrice")} pnl={p.get("unrealizedProfit")} '
+            f'liq={p.get("liquidationPrice")}' for p in rows)
+
+    async def close_all(self):
+        if not self.enabled or not self.configured:
+            return 'Trading executor is disabled or API credentials are missing.'
+        positions = await self._positions()
+        _,_,_,bot_slots = await self._sync_position_ownership(positions)
+        self.store.set_control_value('paused','1')
+        if not bot_slots:
+            return 'No open bot positions. Manual positions were not touched.'
+        results = []
+        for symbol in sorted(bot_slots):
+            await self._private('DELETE',TRADE_CANCEL_ALL_PATH,{'symbol':symbol})
+            result = await self._private('POST',TRADE_CLOSE_ALL_PATH,{'symbol':symbol})
+            results.append(f'{symbol}: {str(result)[:300]}')
+        return ('Bot close-all requests sent; manual positions on other symbols were not touched.\n' +
+                '\n'.join(results))
+
+
 class Scanner:
     def __init__(self,session,store,continuous=False,timeframe='1h',parent=None):
         self.http,self.store,self.continuous = session,store,continuous
@@ -1057,6 +1548,10 @@ class Scanner:
             raise ValueError('ALERT_TTL_SECONDS too small')
         self.retry_handles = set()
         self.media_tasks = set()
+        self.trade_tasks = set()
+        self.trade_executor = BingXTradeExecutor(self)
+        self.control_task = None
+        self.trade_reconcile_task = None
 
     def storage_symbol(self,s):
         return s if self.parent is None else f'{self.timeframe}:{s}'
@@ -1313,10 +1808,32 @@ class Scanner:
             self.stats[d] += 1
             log.info('SIGNAL %s %s RSI=%.8f calc_and_store_ms=%.3f base=%s',
                      self.storage_symbol(s),d,v,(time.monotonic_ns()-start)/1e6,st.source)
+            # Only 1H signals can open a live position. The 1D overlay remains
+            # an informational alert and is never submitted to BingX.
+            if self.timeframe == '1h' and self.trade_executor.enabled:
+                signal_id = f'{self.storage_symbol(s)}:{t}:{d}'
+                task = asyncio.create_task(
+                    self.execute_trade_signal(signal_id,s,d,p,stamp))
+                self.trade_tasks.add(task)
+                task.add_done_callback(self.trade_tasks.discard)
             for event in self.wake.values():
                 event.set()
             if not self.chats:
                 log.info('DRY_RUN %s %s',s,d)
+
+    async def execute_trade_signal(self,signal_id,symbol,direction_name,entry_price,stamp):
+        """Run one guarded trade and keep failures visible to the operator."""
+        try:
+            return await self.trade_executor.execute_signal(
+                signal_id,symbol,direction_name,entry_price,stamp)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.error('TRADE_TASK_ERROR %s type=%s detail=%s',
+                      signal_id,type(exc).__name__,str(exc)[:160])
+            await self.notify_trade(
+                f'❌ Trade was not opened for {symbol}: {type(exc).__name__}')
+            return {'status':'error','error':type(exc).__name__}
 
     def kline(self,s,t,p):
         st = self.states[s]
@@ -1553,6 +2070,96 @@ class Scanner:
                 raise TelegramError(int(body.get('error_code') or resp.status),
                                     float(body.get('parameters',{}).get('retry_after',0)))
             return body['result']
+
+    async def notify_trade(self,text):
+        """Send execution state only to the private BOT chat."""
+        chat = self.chats.get('BOT')
+        if not chat or not self.token:
+            return
+        try:
+            await self.tg('sendMessage',{'chat_id':chat,'text':str(text)[:3900]})
+        except (TelegramError,aiohttp.ClientError,asyncio.TimeoutError) as exc:
+            log.warning('TRADE_TELEGRAM_NOTIFY_FAILED type=%s',type(exc).__name__)
+
+    async def send_trade_control_panel(self):
+        if not self.trade_executor.enabled or not self.chats.get('BOT'):
+            return
+        paused = self.store.control_value('paused') == '1'
+        await self.tg('sendMessage',{
+            'chat_id':self.chats['BOT'],
+            'text':('⚙️ AlHakimi automatic trading control\n'
+                     f'State: {"PAUSED" if paused else "ACTIVE"}\n'
+                     'Use the buttons only for emergency control.'),
+            'reply_markup':{'inline_keyboard':[
+                [{'text':'⏸ Pause new trades','callback_data':'trade_pause'},
+                 {'text':'▶️ Resume trades','callback_data':'trade_resume'}],
+                [{'text':'🚨 Close all positions','callback_data':'trade_close_prompt'},
+                 {'text':'📊 Status','callback_data':'trade_status'}]
+            ]}
+        })
+
+    @staticmethod
+    def _update_chat_id(update):
+        message = update.get('message') or update.get('callback_query',{}).get('message') or {}
+        return str(message.get('chat',{}).get('id',''))
+
+    async def _handle_trade_control(self,update):
+        if self._update_chat_id(update) != str(self.chats.get('BOT','')):
+            return
+        callback = update.get('callback_query')
+        if callback:
+            await self.tg('answerCallbackQuery',{'callback_query_id':callback.get('id','')})
+            action = callback.get('data','')
+        else:
+            message = update.get('message') or {}
+            action = str(message.get('text','')).split()[0].lower()
+        if action in ('trade_pause','/pause'):
+            self.store.set_control_value('paused','1')
+            await self.notify_trade('⏸ New automatic entries are paused.')
+        elif action in ('trade_resume','/resume'):
+            self.store.set_control_value('paused','0')
+            await self.notify_trade('▶️ Automatic entries resumed.')
+        elif action in ('trade_close_prompt','/close_all'):
+            await self.tg('sendMessage',{
+                'chat_id':self.chats['BOT'],
+                'text':'⚠️ Confirm emergency close of all BingX positions:',
+                'reply_markup':{'inline_keyboard':[
+                    [{'text':'✅ Confirm close all','callback_data':'trade_close_confirm'},
+                     {'text':'❌ Cancel','callback_data':'trade_close_cancel'}]
+                ]}
+            })
+        elif action == 'trade_close_confirm':
+            try:
+                await self.notify_trade(await self.trade_executor.close_all())
+            except (BingXTradeError,aiohttp.ClientError,asyncio.TimeoutError) as exc:
+                await self.notify_trade(f'❌ Emergency close failed: {type(exc).__name__}')
+        elif action in ('trade_close_cancel',):
+            await self.notify_trade('Emergency close cancelled.')
+        elif action in ('trade_status','/status'):
+            try:
+                await self.notify_trade(await self.trade_executor.status_text())
+            except (BingXTradeError,aiohttp.ClientError,asyncio.TimeoutError) as exc:
+                await self.notify_trade(f'❌ Status query failed: {type(exc).__name__}')
+
+    async def telegram_control_loop(self):
+        """Poll private Telegram updates for the emergency control buttons."""
+        offset = int(self.store.control_value('telegram_update_offset','0'))
+        while True:
+            try:
+                updates = await self.tg('getUpdates',{
+                    'offset':offset, 'timeout':10,
+                    'allowed_updates':['message','callback_query']
+                })
+                for update in updates:
+                    update_id = int(update.get('update_id',offset))
+                    offset = max(offset,update_id+1)
+                    self.store.set_control_value('telegram_update_offset',offset)
+                    await self._handle_trade_control(update)
+            except asyncio.CancelledError:
+                raise
+            except (TelegramError,aiohttp.ClientError,asyncio.TimeoutError,ValueError) as exc:
+                log.warning('TRADE_TELEGRAM_CONTROL_ERROR type=%s',type(exc).__name__)
+                await asyncio.sleep(2)
 
     async def tg_photo(self,method,chat,photo,message_id=None):
         """Call sendPhoto/editMessageMedia with no caption field."""
@@ -1908,6 +2515,19 @@ class Scanner:
                 task.cancel()
             await asyncio.gather(*tasks,return_exceptions=True)
 
+    async def trade_reconcile_loop(self):
+        """Resolve uncertain orders by clientOrderId; never submit a retry."""
+        while True:
+            try:
+                positions = await self.trade_executor._positions()
+                await self.trade_executor._sync_position_ownership(positions)
+                await self.trade_executor.reconcile_unknown()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error('TRADE_RECONCILE_LOOP_ERROR type=%s',type(exc).__name__)
+            await asyncio.sleep(15)
+
     async def refresh(self):
         while True:
             await asyncio.sleep(3600)
@@ -1921,13 +2541,26 @@ class Scanner:
                 raise RuntimeError('MARKET_UNIVERSE_CHANGED')
 
     async def run(self,stop):
+        self.trade_executor.validate_config()
+        if self.trade_executor.enabled:
+            # Verify private API access before any market scan can create a
+            # signal, then expose the emergency controls before trading starts.
+            await self.trade_executor.startup_check()
         await self.markets()
         self.recover_media_updates()
         syms = list(self.states)
+        if self.trade_executor.enabled:
+            await self.send_trade_control_panel()
         monitor = asyncio.create_task(self.monitor())
         stop_task = asyncio.create_task(stop.wait())
         critical = [monitor,asyncio.create_task(self.history_worker()),asyncio.create_task(self.ticker())]
         critical += [asyncio.create_task(self.sender(k,v)) for k,v in self.chats.items()]
+        trade_workers = []
+        if self.trade_executor.enabled:
+            self.control_task = asyncio.create_task(self.telegram_control_loop())
+            self.trade_reconcile_task = asyncio.create_task(self.trade_reconcile_loop())
+            trade_workers = [self.control_task,self.trade_reconcile_task]
+            critical += trade_workers
         if self.continuous:
             critical.append(asyncio.create_task(self.refresh()))
         sockets = [asyncio.create_task(self.socket(syms[i:i+GROUP])) for i in range(0,len(syms),GROUP)]
@@ -1987,11 +2620,59 @@ class Scanner:
             for task in critical+sockets+[stop_task,btc_task]+list(extra_tasks)+report_tasks:
                 task.cancel()
             await asyncio.gather(*critical,*sockets,stop_task,btc_task,*extra_tasks,*report_tasks,return_exceptions=True)
+            trade_calls = list(self.trade_tasks)
+            for task in trade_calls:
+                task.cancel()
+            if trade_calls:
+                await asyncio.gather(*trade_calls,return_exceptions=True)
             media = list(self.media_tasks)
             for task in media:
                 task.cancel()
             if media:
                 await asyncio.gather(*media,return_exceptions=True)
+
+
+def trade_self_test():
+    """Local tests for sizing, TP math, idempotency, and minimum rejection."""
+    quantity = trade_quantity(Decimal('0.51'),20,Decimal('1'),3,'0.001','2')
+    assert quantity == Decimal('10.200')
+    assert trade_quantity(Decimal('0.51'),20,Decimal('123.456'),3,'0.001','2') == Decimal('0.082')
+    assert trade_take_profit(Decimal('100'),Decimal('0.102'),Decimal('0.51'),50,'LONG',2) == Decimal('102.50')
+    assert trade_take_profit(Decimal('100'),Decimal('0.102'),Decimal('0.51'),50,'SHORT',2) == Decimal('97.50')
+    try:
+        trade_quantity(Decimal('0.51'),20,Decimal('1'),3,'0.001','20')
+    except ValueError as exc:
+        assert 'minimum' in str(exc)
+    else:
+        raise AssertionError('exchange minimum was not enforced')
+    client_id = trade_client_order_id('BTC-USDT:123:LONG')
+    assert client_id == trade_client_order_id('BTC-USDT:123:LONG') and len(client_id) <= 40
+    current,bot_active,manual,bot_slots = classify_trade_positions(
+        [{'symbol':'MANUAL-USDT','positionAmt':'1'},
+         {'symbol':'BOT-USDT','positionAmt':'2'},
+         {'symbol':'FLAT-USDT','positionAmt':'0'}],
+        {'BOT-USDT'},{'PENDING-USDT'})
+    assert current == {'MANUAL-USDT','BOT-USDT'}
+    assert bot_active == {'BOT-USDT'} and manual == {'MANUAL-USDT'}
+    assert bot_slots == {'BOT-USDT','PENDING-USDT'}
+    store = Store(':memory:')
+    try:
+        store.set_bot_position('BOT-USDT',True,'LONG','0.2',1)
+        assert store.bot_position_symbols() == {'BOT-USDT'}
+        store.set_bot_position('BOT-USDT',False,stamp=2)
+        assert not store.bot_position_symbols()
+        assert store.reserve_trade_order('signal-1','BTC-USDT','LONG',client_id,
+                                         quantity,Decimal('1'),20,Decimal('1.1'),1)
+        assert not store.reserve_trade_order('signal-1','BTC-USDT','LONG',client_id,
+                                             quantity,Decimal('1'),20,Decimal('1.1'),2)
+        assert not store.reserve_trade_order('signal-2','BTC-USDT','SHORT',
+                                             trade_client_order_id('signal-2'),quantity,
+                                             Decimal('1'),20,Decimal('.9'),2)
+        store.update_trade_order('signal-1','unknown',error='test')
+        assert store.unknown_trade_orders()[0][3] == client_id
+    finally:
+        store.close()
+    print('TRADE_GUARD_SELF_TEST PASS: minimums, precision, TP math, stable client id, duplicate reservation, unknown reconciliation, manual-position isolation')
 
 
 def closeout_self_test():
@@ -2273,6 +2954,7 @@ def self_test():
         store.close()
     finally:
         hour,now_ms = old_hour,old_now
+    trade_self_test()
     performance_self_test()
     closeout_self_test()
     print('MULTIFRAME_SELF_TEST PASS: 1H/1D thresholds, separate storage, duplicate prevention, alert timeframe, daily alignment')
@@ -2294,6 +2976,12 @@ async def main(args):
         connector = aiohttp.TCPConnector(limit=0,ttl_dns_cache=300,enable_cleanup_closed=True)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15),connector=connector) as session:
             scanner = Scanner(session,store,args.continuous)
+            if args.trade_check:
+                if not scanner.trade_executor.enabled:
+                    raise RuntimeError('Use LIVE_TRADING_ENABLED=1 for --trade-check')
+                await scanner.trade_executor.startup_check()
+                log.info('TRADE_CHECK_ONLY PASS; no order was submitted')
+                return
             if not (args.telegram_test or args.telegram_check or args.continuous):
                 store.report_end_ms = int(os.getenv('REPORT_FINAL_END_MS','0'))
                 if store.report_end_ms:
@@ -2302,7 +2990,7 @@ async def main(args):
                     log.info('PERFORMANCE_CLOSEOUT_ARMED end=%s',clock(store.report_end_ms))
             if args.telegram_test or args.telegram_check or args.continuous:
                 await scanner.check_telegram(send=args.telegram_test)
-            if not (args.telegram_test or args.telegram_check):
+            if not (args.telegram_test or args.telegram_check or args.trade_check):
                 log.info('START version=%s continuous=%s persistent=%s telegram=%s',VERSION,args.continuous,filename!=':memory:',bool(scanner.chats))
                 await scanner.run(stop)
     finally:
@@ -2324,6 +3012,7 @@ if __name__ == '__main__':
     modes.add_argument('--self-test',action='store_true')
     modes.add_argument('--telegram-test',action='store_true')
     modes.add_argument('--telegram-check',action='store_true')
+    modes.add_argument('--trade-check',action='store_true')
     modes.add_argument('--continuous',action='store_true')
     args = parser.parse_args()
     if args.self_test:
