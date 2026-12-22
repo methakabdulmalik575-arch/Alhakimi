@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Live Telegram test or optional deployment and diagnostics'
+        description: 'Telegram scan, guarded BingX trading, deployment, or diagnostics'
         type: choice
-        options: [telegram_campaign, telegram_live, telegram_test, continuous_check, sample, market, stability, deploy_24_7]
+        options: [telegram_campaign, telegram_live, auto_trade_live, telegram_test, continuous_check, sample, market, stability, deploy_24_7]
         default: telegram_campaign
       sessions:
         description: "Finite live test campaign: number of consecutive 354-minute jobs"
@@ -101,6 +101,48 @@ jobs:
           else:
               print('OBSERVED_LIVE_DELIVERY_PASS; verify messages in Telegram')
           PY
+
+      - name: Guarded BingX automatic trading (LIVE - 354 minutes)
+        if: ${{ inputs.mode == 'auto_trade_live' }}
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_VIP_CHAT_ID: ${{ secrets.TELEGRAM_VIP_CHAT_ID }}
+          BINGX_API_KEY: ${{ secrets.BINGX_API_KEY }}
+          BINGX_SECRET_KEY: ${{ secrets.BINGX_SECRET_KEY }}
+          BINGX_API_URL: 'https://open-api.bingx.com'
+          LIVE_TRADING_ENABLED: '1'
+          TRADE_MARGIN_TYPE: 'CROSSED'
+          TRADE_MAX_MARGIN_USDT: '0.51'
+          TRADE_LEVERAGE_CAP: '20'
+          TRADE_TP_MARGIN_PCT: '50'
+          TRADE_MAX_OPEN_SYMBOLS: '3'
+          TRADE_MANUAL_ACCOUNT_MODE: 'SAME_ACCOUNT_MANUAL'
+          SCAN_SAMPLE: '0'
+          SCANNER_DB: ${{ runner.temp }}/alhakimi-live-trade-state/state.sqlite3
+        run: |
+          set -euo pipefail
+          [[ -n "$BINGX_API_KEY" && -n "$BINGX_SECRET_KEY" ]] || { echo 'Missing BINGX_API_KEY or BINGX_SECRET_KEY'; exit 1; }
+          mkdir -p "$(dirname "$SCANNER_DB")"
+          python -u scanner.py --telegram-check
+          python -u scanner.py --trade-check
+          echo 'GUARDED_LIVE_TRADING_STARTED; duplicate-safe orders, exchange minimum checks, and Telegram emergency controls enabled'
+          set +e
+          timeout --kill-after=30s 354m python -u scanner.py 2>&1 | tee auto_trade.log
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          [[ "${codes[1]}" == 0 ]] || exit 1
+          [[ "${codes[0]}" == 124 ]] || { echo 'Scanner exited before live trading deadline'; exit 1; }
+          grep -E 'LIVE_TRADING_API_CHECK PASS|TRADE_MINIMUM_REJECT|TRADE_DUPLICATE_OR_ACTIVE|TRADE_RECONCILE|TRADE_TASK_ERROR' auto_trade.log || true
+
+      - name: Upload guarded trading log
+        if: ${{ always() && inputs.mode == 'auto_trade_live' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: alhakimi-guarded-trading-log-${{ github.run_attempt }}
+          path: auto_trade.log
+          if-no-files-found: ignore
 
       - name: Market diagnostics only (no Telegram alerts)
         if: ${{ inputs.mode == 'sample' || inputs.mode == 'market' || inputs.mode == 'stability' }}
