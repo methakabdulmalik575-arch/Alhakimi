@@ -1274,11 +1274,16 @@ class BingXTradeExecutor:
         values = {k:v for k,v in (params or {}).items() if v is not None}
         values['timestamp'] = now_ms()
         values['recvWindow'] = 5000
-        source = '&'.join(f'{k}={values[k]}' for k in sorted(values))
-        values['signature'] = hmac.new(self.secret.encode(),source.encode(),hashlib.sha256).hexdigest()
+        # BingX verifies the canonical parameter order. Sign the sorted
+        # parameters and send that exact same order; passing the original dict
+        # to aiohttp can otherwise reorder the query string and cause 100001.
+        ordered = sorted(values.items(), key=lambda item: item[0])
+        source = '&'.join(f'{key}={value}' for key,value in ordered)
+        signature = hmac.new(self.secret.encode(),source.encode(),hashlib.sha256).hexdigest()
+        request_params = ordered + [('signature',signature)]
         try:
             async with self.http.request(method,self.base_url+path,
-                                         params=values,
+                                         params=request_params,
                                          headers={'X-BX-APIKEY':self.api_key}) as resp:
                 body = await resp.json()
         except (aiohttp.ClientError,asyncio.TimeoutError,asyncio.IncompleteReadError):
