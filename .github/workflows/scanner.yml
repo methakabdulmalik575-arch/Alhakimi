@@ -1,4 +1,4 @@
-name: Alhakimi100 - RSI6 V1.2.6 VIP Scanner
+name: Alhakimi100 - RSI6 V1.6.1 VIP Scanner
 
 on:
   workflow_dispatch:
@@ -361,7 +361,7 @@ jobs:
           rm -f "$live_log" "$heartbeat"
           set +e
           start_watchdog_s=$(date +%s)
-          setsid timeout --kill-after=30s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
+          setsid timeout --signal=INT --kill-after=60s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
           runner_pid=$!
           watchdog_failed=0
           while kill -0 "$runner_pid" 2>/dev/null; do
@@ -547,7 +547,7 @@ jobs:
           rm -f "$live_log" "$heartbeat"
           set +e
           start_watchdog_s=$(date +%s)
-          setsid timeout --kill-after=30s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
+          setsid timeout --signal=INT --kill-after=60s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
           runner_pid=$!
           watchdog_failed=0
           while kill -0 "$runner_pid" 2>/dev/null; do
@@ -604,7 +604,29 @@ jobs:
               else:
                   print('INCOMPLETE: some alerts not confirmed at both destinations; pending items may carry over')
           if os.getenv('REPORT_FINAL_END_MS'):
-              if 'PERFORMANCE_CLOSEOUT_DELIVERY_PASS' not in log or 'PERFORMANCE_CLOSEOUT_INCOMPLETE' in log:
+              closeout_ok = ('PERFORMANCE_CLOSEOUT_DELIVERY_PASS' in log and
+                             'PERFORMANCE_CLOSEOUT_INCOMPLETE' not in log)
+              if not closeout_ok:
+                  # The timeout can terminate tee before the final log line is
+                  # flushed.  Verify the durable SQLite state instead of
+                  # failing a completed campaign because of a missing marker.
+                  with sqlite3.connect(os.environ['SCANNER_DB']) as close_db:
+                      counts = {
+                          'missing': close_db.execute("""SELECT count(*) FROM outbox o
+                              WHERE label='BOT' AND state='sent' AND NOT EXISTS
+                              (SELECT 1 FROM performance_tracking t WHERE t.id=o.id)""").fetchone()[0],
+                          'unqueued': close_db.execute("""SELECT count(*) FROM performance_tracking t
+                              WHERE NOT EXISTS (SELECT 1 FROM performance_reports r WHERE r.batch=t.batch)""").fetchone()[0],
+                          'pending': close_db.execute("SELECT count(*) FROM performance_tracking WHERE status='pending'").fetchone()[0],
+                          'unsent': close_db.execute("SELECT count(*) FROM performance_delivery WHERE label='BOT' AND state!='sent'").fetchone()[0],
+                          'empty': close_db.execute("""SELECT count(*) FROM performance_reports r
+                              WHERE NOT EXISTS (SELECT 1 FROM performance_delivery d
+                              WHERE d.batch=r.batch AND d.label='BOT')""").fetchone()[0],
+                          'alert_pending': close_db.execute("SELECT count(*) FROM outbox WHERE state='pending'").fetchone()[0],
+                      }
+                  print('PERFORMANCE_CLOSEOUT_DB_COUNTS', counts)
+                  closeout_ok = not any(counts.values())
+              if not closeout_ok:
                   raise SystemExit('FAIL: final report delivery or inclusion not confirmed')
               if 'PERFORMANCE_CLOSEOUT_VALUES_INCOMPLETE' in log:
                   print('INCOMPLETE: some reported values are N/A; see report')
@@ -738,7 +760,7 @@ jobs:
           rm -f "$live_log" "$heartbeat"
           set +e
           start_watchdog_s=$(date +%s)
-          setsid timeout --kill-after=30s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
+          setsid timeout --signal=INT --kill-after=60s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
           runner_pid=$!
           watchdog_failed=0
           while kill -0 "$runner_pid" 2>/dev/null; do
@@ -795,7 +817,29 @@ jobs:
               else:
                   print('INCOMPLETE: some alerts not confirmed at both destinations; pending items may carry over')
           if os.getenv('REPORT_FINAL_END_MS'):
-              if 'PERFORMANCE_CLOSEOUT_DELIVERY_PASS' not in log or 'PERFORMANCE_CLOSEOUT_INCOMPLETE' in log:
+              closeout_ok = ('PERFORMANCE_CLOSEOUT_DELIVERY_PASS' in log and
+                             'PERFORMANCE_CLOSEOUT_INCOMPLETE' not in log)
+              if not closeout_ok:
+                  # The timeout can terminate tee before the final log line is
+                  # flushed.  Verify the durable SQLite state instead of
+                  # failing a completed campaign because of a missing marker.
+                  with sqlite3.connect(os.environ['SCANNER_DB']) as close_db:
+                      counts = {
+                          'missing': close_db.execute("""SELECT count(*) FROM outbox o
+                              WHERE label='BOT' AND state='sent' AND NOT EXISTS
+                              (SELECT 1 FROM performance_tracking t WHERE t.id=o.id)""").fetchone()[0],
+                          'unqueued': close_db.execute("""SELECT count(*) FROM performance_tracking t
+                              WHERE NOT EXISTS (SELECT 1 FROM performance_reports r WHERE r.batch=t.batch)""").fetchone()[0],
+                          'pending': close_db.execute("SELECT count(*) FROM performance_tracking WHERE status='pending'").fetchone()[0],
+                          'unsent': close_db.execute("SELECT count(*) FROM performance_delivery WHERE label='BOT' AND state!='sent'").fetchone()[0],
+                          'empty': close_db.execute("""SELECT count(*) FROM performance_reports r
+                              WHERE NOT EXISTS (SELECT 1 FROM performance_delivery d
+                              WHERE d.batch=r.batch AND d.label='BOT')""").fetchone()[0],
+                          'alert_pending': close_db.execute("SELECT count(*) FROM outbox WHERE state='pending'").fetchone()[0],
+                      }
+                  print('PERFORMANCE_CLOSEOUT_DB_COUNTS', counts)
+                  closeout_ok = not any(counts.values())
+              if not closeout_ok:
                   raise SystemExit('FAIL: final report delivery or inclusion not confirmed')
               if 'PERFORMANCE_CLOSEOUT_VALUES_INCOMPLETE' in log:
                   print('INCOMPLETE: some reported values are N/A; see report')
@@ -929,7 +973,7 @@ jobs:
           rm -f "$live_log" "$heartbeat"
           set +e
           start_watchdog_s=$(date +%s)
-          setsid timeout --kill-after=30s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
+          setsid timeout --signal=INT --kill-after=60s 354m bash -c 'python -u scanner.py 2>&1 | tee "$1"' _ "$live_log" &
           runner_pid=$!
           watchdog_failed=0
           while kill -0 "$runner_pid" 2>/dev/null; do
@@ -986,7 +1030,29 @@ jobs:
               else:
                   print('INCOMPLETE: some alerts not confirmed at both destinations; pending items may carry over')
           if os.getenv('REPORT_FINAL_END_MS'):
-              if 'PERFORMANCE_CLOSEOUT_DELIVERY_PASS' not in log or 'PERFORMANCE_CLOSEOUT_INCOMPLETE' in log:
+              closeout_ok = ('PERFORMANCE_CLOSEOUT_DELIVERY_PASS' in log and
+                             'PERFORMANCE_CLOSEOUT_INCOMPLETE' not in log)
+              if not closeout_ok:
+                  # The timeout can terminate tee before the final log line is
+                  # flushed.  Verify the durable SQLite state instead of
+                  # failing a completed campaign because of a missing marker.
+                  with sqlite3.connect(os.environ['SCANNER_DB']) as close_db:
+                      counts = {
+                          'missing': close_db.execute("""SELECT count(*) FROM outbox o
+                              WHERE label='BOT' AND state='sent' AND NOT EXISTS
+                              (SELECT 1 FROM performance_tracking t WHERE t.id=o.id)""").fetchone()[0],
+                          'unqueued': close_db.execute("""SELECT count(*) FROM performance_tracking t
+                              WHERE NOT EXISTS (SELECT 1 FROM performance_reports r WHERE r.batch=t.batch)""").fetchone()[0],
+                          'pending': close_db.execute("SELECT count(*) FROM performance_tracking WHERE status='pending'").fetchone()[0],
+                          'unsent': close_db.execute("SELECT count(*) FROM performance_delivery WHERE label='BOT' AND state!='sent'").fetchone()[0],
+                          'empty': close_db.execute("""SELECT count(*) FROM performance_reports r
+                              WHERE NOT EXISTS (SELECT 1 FROM performance_delivery d
+                              WHERE d.batch=r.batch AND d.label='BOT')""").fetchone()[0],
+                          'alert_pending': close_db.execute("SELECT count(*) FROM outbox WHERE state='pending'").fetchone()[0],
+                      }
+                  print('PERFORMANCE_CLOSEOUT_DB_COUNTS', counts)
+                  closeout_ok = not any(counts.values())
+              if not closeout_ok:
                   raise SystemExit('FAIL: final report delivery or inclusion not confirmed')
               if 'PERFORMANCE_CLOSEOUT_VALUES_INCOMPLETE' in log:
                   print('INCOMPLETE: some reported values are N/A; see report')
