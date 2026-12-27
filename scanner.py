@@ -1,4 +1,4 @@
-"""Alhakimi100 V1.5.2 — BingX RSI-6 alerts with guarded optional execution.
+"""Alhakimi100 V1.6.1 — BingX RSI-6 alerts with guarded optional execution.
 Continuous mode requires a persistent Linux host and a private state directory.
 """
 import argparse
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - the workflow installs Pillow
 
 API = 'https://open-api.bingx.com'
 WS = 'wss://open-api-swap.bingx.com/swap-market'
-VERSION = '1.5.3'
+VERSION = '1.6.1'
 NETWORK_RETRY_LIMIT = 5
 NETWORK_RETRY_MAX_DELAY = 30
 # Pre-order checks may be repeated after a temporary private-API failure.
@@ -50,13 +50,20 @@ TRANSIENT_NETWORK_ERRORS = (
     OSError,
 )
 H = 3_600_000
-# 1H RSI-6 thresholds: LONG at or below 2.70; SHORT at or above 98.60.
-LONG_MAX, SHORT_MIN = 2.70, 98.60
+# 1H RSI-6 impulse gates for the approved development strategy.
+# A live threshold crossing creates a direct signal.  The closed-candle
+# deceleration path remains active independently of that direct signal.
+LONG_MAX, SHORT_MIN = 1.40, 99.37
+LONG_WATCH, SHORT_WATCH = 2.70, 98.60
+DECELERATION_D1_MIN = 40.0
+DECELERATION_D2_MIN = 60.0
+DECELERATION_G3_MAX = 20.0
 FRAMES = {'1h': (H, LONG_MAX, SHORT_MIN),
           '1d': (24*H, 5.0, 96.0)}
 REPORT_PERIOD = 20*H
 REPORT_MINUTE = 60_000
 REPORT_LEVERAGE = Decimal(20)
+REPORT_ENTRY_MARGIN_USDT = Decimal('1')
 REPORT_EARLY_MS = 30*REPORT_MINUTE
 REPORT_FREEZE_MS = 5*REPORT_MINUTE
 REPORT_SEND_RESERVE_MS = 90_000
@@ -218,6 +225,29 @@ def performance_price_fields(row):
             return None
         return (report_price_text(entry), report_price_text(high),
                 report_price_text(low))
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+
+
+def performance_dollar_fields(row):
+    """Convert observed leveraged percentages into USD at the report margin.
+
+    ``best`` and ``worst`` are already leveraged returns on margin.  The
+    report therefore converts them with percentage / 100 * 1 USDT, while
+    keeping positive profit and negative loss separate.  These are observed
+    extrema, not a claim that the trade was actually closed at either value.
+    """
+    if len(row) < 6 or row[5] != 'ready':
+        return None
+    try:
+        best = Decimal(str(row[2]))
+        worst = Decimal(str(row[3]))
+        hundred = Decimal(100)
+        profit = max(best, Decimal(0)) * REPORT_ENTRY_MARGIN_USDT / hundred
+        loss = min(worst, Decimal(0)) * REPORT_ENTRY_MARGIN_USDT / hundred
+        if not all(v.is_finite() for v in (best,worst,profit,loss)):
+            return None
+        return profit, loss
     except (ArithmeticError, TypeError, ValueError):
         return None
 
@@ -451,7 +481,7 @@ class GoldenImageEngine:
         cls.check()
         # Keep the approved vertical card readable. Large cohorts are split
         # into image pages, never into captions or text messages.
-        height = max(1350, 1900 + len(rows)*88)
+        height = max(1350, 2105 + len(rows)*88)
         im = cls._base(REPORT_IMAGE_WIDTH, height)
         title = 'VIP PERFORMANCE'
         cls._decorative_header(im, title, 'VIP TRADING')
@@ -462,9 +492,14 @@ class GoldenImageEngine:
         cls._center_fit(im, 500, span, 900, 29, 'serif', fill=cls.MUTED)
         y = 570
         d.line((82, y, im.width-82, y), fill=cls.GOLD_LINE, width=3)
+        cls._row(im, y+45, f'{REPORT_ENTRY_MARGIN_USDT:g} USDT', 'Entry Margin',
+                 value_size=31, label_size=29)
+        y += 66
         summary_rows = summary_rows or rows
         total = len(summary_rows)
         wins = losses = neutral = missing = 0
+        observed_profit = Decimal(0)
+        observed_loss = Decimal(0)
         for row in summary_rows:
             symbol, direction_name, best, worst, approximate, status = row[:6]
             if status != 'ready':
@@ -474,10 +509,16 @@ class GoldenImageEngine:
                 wins += value > 0
                 losses += value < 0
                 neutral += value == 0
+                dollars = performance_dollar_fields(row)
+                if dollars is not None:
+                    observed_profit += dollars[0]
+                    observed_loss += dollars[1]
         stats = [('Total Signals', total+duplicates), ('Unique Coins', total),
                  ('Duplicates Removed', duplicates),
                  ('Winning Coins', wins), ('Losing Coins', losses),
-                 ('Missing Data', missing)]
+                 ('Missing Data', missing),
+                 ('Observed Profit', f'+${observed_profit:.2f}'),
+                 ('Observed Loss', f'${observed_loss:.2f}')]
         for label, value in stats:
             cls._row(im, y+45, value, label, value_size=31, label_size=29)
             y += 66
@@ -492,16 +533,22 @@ class GoldenImageEngine:
                 worst_text = f'{Decimal(worst):+.2f}%'
             else:
                 best_text = worst_text = 'N/A'
+            dollars = performance_dollar_fields(row)
             if approximate and status == 'ready':
                 best_text += '*'
-            d.text((82, y), best_text, font=cls.font(28, 'sans'), fill=color, anchor='lm')
-            d.text((390, y), '20×', font=cls.font(27, 'sans'), fill=cls.WHITE, anchor='lm')
-            d.ellipse((462, y-15, 492, y+15), fill=color)
+                worst_text += '*'
+            if dollars is None:
+                profit_text = loss_text = 'N/A'
+            else:
+                profit_text = f'${dollars[0]:+.2f}'
+                loss_text = f'${dollars[1]:+.2f}'
+            d.text((82, y), f'Profit {profit_text} | {best_text}',
+                   font=cls.font(24, 'sans'), fill=color, anchor='lm')
+            d.text((520, y), '20×', font=cls.font(27, 'sans'), fill=cls.WHITE, anchor='lm')
+            d.ellipse((592, y-15, 622, y+15), fill=color)
             d.text((im.width-82, y), f'{index}. {symbol}', font=cls.font(28, 'serif'),
                    fill=cls.GOLD, anchor='rm')
-            # Worst return is printed directly under the best return, retaining
-            # the reference layout while making the report more truthful.
-            d.text((82, y+31), f'worst {worst_text}', font=cls.font(19, 'sans'),
+            d.text((82, y+31), f'Loss {loss_text} | {worst_text}', font=cls.font(24, 'sans'),
                    fill=cls.RED if status == 'ready' and Decimal(worst or 0) < 0 else cls.MUTED,
                    anchor='lm')
             prices = performance_price_fields(row)
@@ -677,6 +724,134 @@ def direction(v,timeframe='1h'):
     return 'LONG' if v <= low else 'SHORT' if v >= high else None
 
 
+def closed_rsi_history(rows):
+    """Return Wilder RSI values aligned to the supplied closed candles.
+
+    The live candle is deliberately excluded.  The first value is available
+    at the seventh close, after the six initial price changes have seeded the
+    Wilder averages.
+    """
+    if len(rows) < 7:
+        return []
+    prices = [float(p) for _,p in rows]
+    changes = [b-a for a,b in zip(prices,prices[1:])]
+    gain = sum(max(x,0) for x in changes[:6])/6
+    loss = sum(max(-x,0) for x in changes[:6])/6
+    values = [rsi(gain,loss)]
+    for old,new in zip(prices[6:],prices[7:]):
+        gain,loss = advance(gain,loss,old,new)
+        values.append(rsi(gain,loss))
+    return values
+
+
+def deceleration_metrics_from_rsi(values,direction_name):
+    """Calculate the first and second RS-growth decelerations.
+
+    SHORT uses RS = RSI/(100-RSI).  LONG mirrors the same strength as
+    downside RS = (100-RSI)/RSI, so both directions are measured in their
+    own impulse direction rather than comparing raw RSI points.
+    """
+    if len(values) < 4 or direction_name not in ('LONG','SHORT'):
+        return None
+    strengths = []
+    for value in values[-4:]:
+        value = float(value)
+        if not math.isfinite(value) or value <= 0 or value >= 100:
+            return None
+        if direction_name == 'SHORT':
+            strength = value/(100-value)
+        else:
+            strength = (100-value)/value
+        if not math.isfinite(strength) or strength <= 0:
+            return None
+        strengths.append(strength)
+    growth = [100*(strengths[i]/strengths[i-1]-1)
+              for i in range(1,len(strengths))]
+    if any(not math.isfinite(x) or x <= 0 for x in growth):
+        return None
+    d1 = 100*(1-growth[1]/growth[0])
+    d2 = 100*(1-growth[2]/growth[1])
+    if not all(math.isfinite(x) for x in (d1,d2)):
+        return None
+    if d1 < DECELERATION_D1_MIN or d2 < DECELERATION_D2_MIN:
+        return None
+    if not 0 <= growth[2] <= DECELERATION_G3_MAX:
+        return None
+    return {
+        'growth': tuple(growth),
+        'd1': d1,
+        'd2': d2,
+        'strength': strengths[-1],
+        'rsi': float(values[-1]),
+    }
+
+
+def deceleration_signal(rows):
+    """Evaluate the approved closed-candle RS-deceleration path.
+
+    This intentionally removes EXHAUSTION REVERSAL.  This path remains
+    independent of the direct live RSI threshold path.  A signal here requires
+    the impulse gate, two mathematical decelerations, and a one-close price
+    confirmation.  It returns None until every condition is true.
+    """
+    if len(rows) < 10:
+        return None
+    values = closed_rsi_history(rows)
+    if len(values) < 4:
+        return None
+    latest = values[-1]
+    previous_close = float(rows[-2][1])
+    latest_close = float(rows[-1][1])
+    candidates = []
+    if latest >= SHORT_MIN and latest >= SHORT_WATCH:
+        candidates.append(('SHORT', latest_close < previous_close))
+    if latest <= LONG_MAX and latest <= LONG_WATCH:
+        candidates.append(('LONG', latest_close > previous_close))
+    for direction_name, price_confirmed in candidates:
+        if not price_confirmed:
+            continue
+        metrics = deceleration_metrics_from_rsi(values,direction_name)
+        if metrics is not None:
+            metrics['direction'] = direction_name
+            metrics['price_confirmed'] = True
+            metrics['trigger'] = 'RS_DECELERATION'
+            return metrics
+    return None
+
+
+def direct_impulse_signal(rows, live_value):
+    """Return a direct 1H signal when the live RSI crosses an impulse gate.
+
+    The direct path is deliberately separate from the closed-candle
+    deceleration path.  It uses the current in-progress RSI value, so it can
+    alert as soon as the threshold is reached; the deceleration path still
+    waits for a closed candle and its D1/D2/G3 and price-confirmation rules.
+    """
+    try:
+        live_value = float(live_value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(live_value) or not 0 <= live_value <= 100 or len(rows) < 7:
+        return None
+    closed_values = closed_rsi_history(rows)
+    if not closed_values:
+        return None
+    previous_closed = closed_values[-1]
+    if previous_closed < SHORT_MIN <= live_value:
+        return {
+            'direction': 'SHORT', 'rsi': live_value, 'growth': (),
+            'd1': None, 'd2': None, 'price_confirmed': False,
+            'trigger': 'RSI_THRESHOLD_DIRECT',
+        }
+    if previous_closed > LONG_MAX >= live_value:
+        return {
+            'direction': 'LONG', 'rsi': live_value, 'growth': (),
+            'd1': None, 'd2': None, 'price_confirmed': False,
+            'trigger': 'RSI_THRESHOLD_DIRECT',
+        }
+    return None
+
+
 def valid_rows(rows, last=None, period=H):
     # Daily alignment is learned from exchange candle openings, never local time.
     offset = rows[-1][0] % period if rows and period > H else 0
@@ -779,6 +954,7 @@ def performance_messages(rows,closeout=False):
             result='N/A'; unknown+=1
         else:
             v=Decimal(best)
+            w=Decimal(worst)
             # Count sign before formatting; exactly zero is neutral.
             positive_count += v>0
             negative_count += v<0
@@ -786,6 +962,12 @@ def performance_messages(rows,closeout=False):
             result=f'{v:+.2f}%' if v else '0.00%'
             if approximate:
                 result+='*'; marked=True
+            dollars = performance_dollar_fields(row)
+            if dollars is None:
+                result = f'P/L N/A | best {result} / worst {w:+.2f}%'
+            else:
+                result = (f'Profit ${dollars[0]:+.2f} / {result} | '
+                          f'Loss ${dollars[1]:+.2f} / {w:+.2f}%')
         suffix = ''
         if closeout:
             duration = max(0,row[6])//REPORT_MINUTE
@@ -793,8 +975,17 @@ def performance_messages(rows,closeout=False):
         lines.append(f'{i}- Coin: {symbol} {emoji} ×20 / {result}{suffix}')
     n=positive_count+negative_count+flat_count
     rate_prefix = '' if closeout else '20-hour '
+    observed_profit = Decimal(0)
+    observed_loss = Decimal(0)
+    for row in rows:
+        dollars = performance_dollar_fields(row)
+        if dollars is not None:
+            observed_profit += dollars[0]
+            observed_loss += dollars[1]
     summary = [f'• {rate_prefix}profit rate = {positive_count/n*100:.2f}%' if n else f'• {rate_prefix}profit rate = N/A',
-               f'• {rate_prefix}loss rate = {negative_count/n*100:.2f}%' if n else f'• {rate_prefix}loss rate = N/A']
+               f'• {rate_prefix}loss rate = {negative_count/n*100:.2f}%' if n else f'• {rate_prefix}loss rate = N/A',
+               f'• Observed profit = ${observed_profit:+.2f}',
+               f'• Observed loss = ${observed_loss:+.2f}']
     if flat_count: summary.append(f'• Neutral signals = {flat_count}')
     if unknown: summary.append(f'• N/A signals = {unknown} (excluded from rates)')
     if marked: summary.append('* Conservative observed return; partial boundary minute may contain a better price or a worse loss.')
@@ -1942,15 +2133,17 @@ class Scanner:
         self.stats['rsi_evaluations'] += 1
         self.rsi_min = min(self.rsi_min,v)
         self.rsi_max = max(self.rsi_max,v)
-        # Periodic independent numeric checks, plus every threshold candidate.
-        d = direction(v,self.timeframe)
-        candidate = d is not None and (t,d) not in st.sent
+        # Periodic independent numeric checks, plus every ordinary threshold
+        # candidate.  The live value is audited, but it is never used as the
+        # final 1H signal value: the deceleration path uses closed candles.
+        live_direction = direction(v,self.timeframe)
+        candidate = live_direction is not None and (t,live_direction) not in st.sent
         if candidate or min(abs(v-self.low),abs(v-self.high)) < 1e-10 or now_ms()-st.audited_at >= 60_000:
             ref = reference_rsi([x[1] for x in st.rows]+[p])
             err = abs(ref-v)
             self.stats['rsi_audits'] += 1
             st.audited_at = now_ms()
-            if err > 1e-7 or (direction(ref,self.timeframe) != d and min(abs(v-self.low),abs(v-self.high)) > 1e-10):
+            if err > 1e-7 or (direction(ref,self.timeframe) != live_direction and min(abs(v-self.low),abs(v-self.high)) > 1e-10):
                 self.stats['rsi_mismatch'] += 1
                 st.ready = False
                 self.store.invalidate(self.storage_symbol(s))
@@ -1959,9 +2152,22 @@ class Scanner:
                 return
             if min(abs(v-self.low),abs(v-self.high)) < 1e-10:
                 v = ref
-                d = direction(v,self.timeframe)
-        if not d:
+                live_direction = direction(v,self.timeframe)
+        if self.timeframe == '1h':
+            # The direct impulse path fires on the live RSI threshold
+            # crossing.  If it does not fire, keep evaluating the independent
+            # closed-candle RS-deceleration path.
+            signal = direct_impulse_signal(st.rows,v) or deceleration_signal(st.rows)
+        else:
+            # Keep the existing 1D overlay informational and unchanged.
+            signal = None
+            if live_direction is not None:
+                signal = {'direction': live_direction, 'rsi': v,
+                          'growth': (), 'd1': None, 'd2': None,
+                          'price_confirmed': True}
+        if not signal:
             return
+        d = signal['direction']
         self.stats['threshold_hits'] += 1
         st.sent = {k for k in st.sent if k[0] >= t-self.period}
         if (t,d) in st.sent:
@@ -1986,8 +2192,17 @@ class Scanner:
         if inserted:
             self.stats['detected'] += 1
             self.stats[d] += 1
+            if self.timeframe == '1h':
+                if signal.get('trigger') == 'RSI_THRESHOLD_DIRECT':
+                    log.info('IMPULSE_THRESHOLD_PASS %s direction=%s RSI=%.8f trigger=live_threshold',
+                             self.storage_symbol(s),d,signal['rsi'])
+                else:
+                    g1,g2,g3 = signal['growth']
+                    log.info('DECELERATION_PASS %s direction=%s RSI=%.8f G=%.2f,%.2f,%.2f D1=%.2f D2=%.2f',
+                             self.storage_symbol(s),d,signal['rsi'],g1,g2,g3,
+                             signal['d1'],signal['d2'])
             log.info('SIGNAL %s %s RSI=%.8f calc_and_store_ms=%.3f base=%s',
-                     self.storage_symbol(s),d,v,(time.monotonic_ns()-start)/1e6,st.source)
+                     self.storage_symbol(s),d,signal['rsi'],(time.monotonic_ns()-start)/1e6,st.source)
             # Only 1H signals can open a live position. The 1D overlay remains
             # an informational alert and is never submitted to BingX.
             if self.timeframe == '1h' and self.trade_executor.enabled:
@@ -2434,7 +2649,10 @@ class Scanner:
             if send:
                 await self.tg('sendMessage',{'chat_id':chat,'text':
                     f'Alhakimi100 V{VERSION}\nTELEGRAM CONNECTION TEST\nRSI-6 | Timeframe: 1H\n'
-                    f'LONG <= {LONG_MAX:g}\nSHORT >= {SHORT_MIN:g}\n1D LONG <= 5 | SHORT >= 96\nTEST ONLY - NOT A TRADE SIGNAL\nDeveloper: AlHakimi🥇'})
+                    f'DIRECT LIVE LONG <= {LONG_MAX:g}\nDIRECT LIVE SHORT >= {SHORT_MIN:g}\n'
+                    f'WATCH LONG <= {LONG_WATCH:g} | WATCH SHORT >= {SHORT_WATCH:g}\n'
+                    f'RS DECEL D1 >= {DECELERATION_D1_MIN:g}% | D2 >= {DECELERATION_D2_MIN:g}% | G3 <= {DECELERATION_G3_MAX:g}%\n'
+                    '1D LONG <= 5 | SHORT >= 96\nTEST ONLY - NOT A TRADE SIGNAL\nDeveloper: AlHakimi🥇'})
             log.info('TELEGRAM_%s PASS',label)
         await asyncio.gather(*(check(k,v) for k,v in self.chats.items()))
         log.info('TELEGRAM_CONNECTION_PASS')
@@ -2744,6 +2962,31 @@ class Scanner:
                 log.info('MARKET_UNIVERSE_CHANGED restart_required=1')
                 raise RuntimeError('MARKET_UNIVERSE_CHANGED')
 
+    async def drain_closeout(self, seconds=45):
+        """Finish the final report cohort before worker cancellation.
+
+        A timeout signal can arrive just as the performance worker is about to
+        queue or send the final report.  Give the worker a bounded graceful
+        drain so the database, Telegram delivery, and closeout log agree.
+        """
+        if not self.store.report_end_ms or not self.chats.get('BOT'):
+            return
+        deadline = time.monotonic()+seconds
+        last_counts = None
+        while time.monotonic() < deadline:
+            stamp = now_ms()
+            self.store.closeout_snapshot(stamp)
+            self.store.closeout_unavailable()
+            for batch in self.store.performance_batches(stamp):
+                self.store.queue_performance(batch,self.chats,stamp)
+            counts = self.store.closeout_counts()
+            last_counts = counts
+            if not any(value for key,value in counts.items() if key != 'unavailable'):
+                log.info('PERFORMANCE_CLOSEOUT_DRAIN_PASS counts=%s',counts)
+                return
+            await asyncio.sleep(1)
+        log.error('PERFORMANCE_CLOSEOUT_DRAIN_TIMEOUT counts=%s',last_counts)
+
     async def run(self,stop):
         self.trade_executor.validate_config()
         self.write_heartbeat('run_start')
@@ -2784,6 +3027,7 @@ class Scanner:
                 for task in done:
                     watched.discard(task)
                     if task == stop_task:
+                        await self.drain_closeout()
                         return
                     if task in extra_tasks:
                         frame = extra_tasks[task]
@@ -2947,6 +3191,10 @@ def performance_self_test():
     assert image.size == SIGNAL_IMAGE_SIZE and image.mode == 'RGB'
     report = GoldenImageEngine.report([('CORE-USDT','LONG','40','-20',0,'ready',REPORT_PERIOD,'1')],start,end)
     assert Image.open(BytesIO(report)).width == REPORT_IMAGE_WIDTH
+    dollars = performance_dollar_fields(('CORE-USDT','LONG','40','-20',0,'ready',REPORT_PERIOD,'1'))
+    assert dollars == (Decimal('.4'),Decimal('-.2'))
+    assert 'Observed profit = $+0.40' in '\n'.join(performance_messages(
+        [('CORE-USDT','LONG','40','-20',0,'ready',REPORT_PERIOD,'1')]))
     async def test_report_delivery():
         store=Store(':memory:')
         sc=Scanner(None,store)
@@ -2982,7 +3230,17 @@ def self_test():
     down = [(a,2000-b) for a,b in up]
     flat = [(a,5.) for a,b in up]
     assert rsi(*seed(up)) == 100 and rsi(*seed(down)) == 0 and rsi(*seed(flat)) == 50
-    assert [direction(v) for v in (2.699,2.70,2.701,98.599,98.60,98.601)] == ['LONG','LONG',None,None,'SHORT','SHORT']
+    assert [direction(v) for v in (1.399,1.40,1.401,99.369,99.37,99.371)] == ['LONG','LONG',None,None,'SHORT','SHORT']
+    short_metrics = deceleration_metrics_from_rsi(
+        [98.0392157,99.009901,99.337748,99.378882],'SHORT')
+    long_metrics = deceleration_metrics_from_rsi(
+        [1.9607843,.990099,.6622517,.621118],'LONG')
+    assert short_metrics and short_metrics['d1'] >= 50 and short_metrics['d2'] >= 86
+    assert long_metrics and long_metrics['d1'] >= 50 and long_metrics['d2'] >= 86
+    direct_short_rows = [(t+i*H,p) for i,p in enumerate((100.,99.,100.,101.,102.,103.,104.))]
+    direct_long_rows = [(t+i*H,p) for i,p in enumerate((100.,101.,100.,99.,98.,97.,96.))]
+    assert direct_impulse_signal(direct_short_rows,99.37)['direction'] == 'SHORT'
+    assert direct_impulse_signal(direct_long_rows,1.40)['direction'] == 'LONG'
     assert parse_klines([{'T':t,'c':'123'}]) == [(t,123.)]
     assert parse_klines({'K':{'t':t,'T':t+H-1,'c':'123'}}) == [(t,123.)]
     assert direction(0) == 'LONG' and direction(100) == 'SHORT' and direction(5) is None
@@ -3037,7 +3295,9 @@ def self_test():
             sc.states['UP-USDT'] = st = State(); st.load(up); st.connected = True
             sc.kline('UP-USDT',t,1250.)
             sc.kline('UP-USDT',t,1250.)
-            assert sc.stats['SHORT'] == 1 and store.pending() == 2
+            # A monotonic rally is intentionally rejected: RSI alone is no
+            # longer enough after the 1.6.0 closed-candle deceleration gate.
+            assert sc.stats['SHORT'] == 0 and store.pending() == 0
             st.trades[t] = (t+H-1000,1250.)
             now_ms = lambda: current+H-500
             sc.kline('UP-USDT',t,1250.)
@@ -3053,9 +3313,10 @@ def self_test():
             sc.states['DOWN-USDT'] = st2 = State()
             st2.load([(a+H,b) for a,b in down]); st2.connected = True
             sc.kline('DOWN-USDT',current,749.)
-            assert sc.stats['LONG'] == 1
+            assert sc.stats['LONG'] == 0
             store.save('DOWN-USDT',st2)
             store.quarantine('EXCLUDED-USDT')
+            assert store.add('MANUAL-USDT',current,'LONG',now_ms(),'manual',sc.chats)
             row = store.next('1'); assert row
             store.finish(row[0],'1','sent')
             before = store.pending()
@@ -3069,7 +3330,7 @@ def self_test():
             store = Store(path)
             assert store.load('DOWN-USDT') and 'EXCLUDED-USDT' in store.quarantined()
             assert store.pending() == before
-            assert not store.add('DOWN-USDT',current,'LONG',now_ms(),'duplicate',sc.chats)
+            assert not store.add('MANUAL-USDT',current,'LONG',now_ms(),'duplicate',sc.chats)
             assert store.next('-1001')
             store.close()
     finally:
@@ -3143,15 +3404,19 @@ def self_test():
             st.connected = True
             sc.kline('TEST-USDT',t,1250.)
             sc.kline('TEST-USDT',t,1250.)
-            assert sc.stats['SHORT'] == 1
+            if f == '1h':
+                assert sc.stats['SHORT'] == 0
+            else:
+                assert sc.stats['SHORT'] == 1
             store.save(sc.storage_symbol('TEST-USDT'),st)
             assert store.load(sc.storage_symbol('TEST-USDT'),period)
             assert parse_klines([{'T':t,'c':'123'}],period) == [(t,123.)]
-        assert store.pending() == 4
+        assert store.pending() == 2
         keys = {r[0] for r in store.db.execute('SELECT id FROM signals')}
-        assert keys == {f'TEST-USDT:{t}:SHORT',f'1d:TEST-USDT:{t}:SHORT'}
+        assert keys == {f'1d:TEST-USDT:{t}:SHORT'}
         texts = {r[0] for r in store.db.execute('SELECT text FROM outbox')}
-        assert all(any(f'Timeframe: {f}' in x for x in texts) for f in ('1H','1D'))
+        assert any('Timeframe: 1D' in x for x in texts)
+        assert not any('Timeframe: 1H' in x for x in texts)
         daily = Scanner(None,store,timeframe='1d',parent=root)
         daily.offsets['TEST-USDT'] = 16*H
         assert daily.boundary('TEST-USDT',t+H) == t-8*H
