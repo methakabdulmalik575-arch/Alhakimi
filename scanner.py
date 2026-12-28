@@ -1,4 +1,4 @@
-"""Alhakimi100 V1.6.1 — BingX RSI-6 alerts with guarded optional execution.
+"""Alhakimi100 V1.6.2 — BingX RSI-6 alerts with guarded optional execution.
 Continuous mode requires a persistent Linux host and a private state directory.
 """
 import argparse
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - the workflow installs Pillow
 
 API = 'https://open-api.bingx.com'
 WS = 'wss://open-api-swap.bingx.com/swap-market'
-VERSION = '1.6.1'
+VERSION = '1.6.2'
 NETWORK_RETRY_LIMIT = 5
 NETWORK_RETRY_MAX_DELAY = 30
 # Pre-order checks may be repeated after a temporary private-API failure.
@@ -50,11 +50,11 @@ TRANSIENT_NETWORK_ERRORS = (
     OSError,
 )
 H = 3_600_000
-# 1H RSI-6 impulse gates for the approved development strategy.
-# A live threshold crossing creates a direct signal.  The closed-candle
-# deceleration path remains active independently of that direct signal.
+# 1H RSI-6 gates for the approved development strategy.
+# The direct live-threshold path is intentionally unchanged.  The independent
+# closed-candle RS-deceleration path has its own, wider RSI gates.
 LONG_MAX, SHORT_MIN = 1.40, 99.37
-LONG_WATCH, SHORT_WATCH = 2.70, 98.60
+DECELERATION_LONG_MAX, DECELERATION_SHORT_MIN = 2.00, 98.60
 DECELERATION_D1_MIN = 40.0
 DECELERATION_D2_MIN = 60.0
 DECELERATION_G3_MAX = 20.0
@@ -790,9 +790,11 @@ def deceleration_signal(rows):
     """Evaluate the approved closed-candle RS-deceleration path.
 
     This intentionally removes EXHAUSTION REVERSAL.  This path remains
-    independent of the direct live RSI threshold path.  A signal here requires
-    the impulse gate, two mathematical decelerations, and a one-close price
-    confirmation.  It returns None until every condition is true.
+    independent of the direct live RSI threshold path.  It compares only
+    completed hourly candles: the latest closed RSI must pass the deceleration
+    gate, RS growth must slow through D1/D2 while G3 stays within its limit,
+    and the latest close must confirm weakening in the signal direction.
+    It returns None until every condition is true.
     """
     if len(rows) < 10:
         return None
@@ -803,9 +805,9 @@ def deceleration_signal(rows):
     previous_close = float(rows[-2][1])
     latest_close = float(rows[-1][1])
     candidates = []
-    if latest >= SHORT_MIN and latest >= SHORT_WATCH:
+    if latest >= DECELERATION_SHORT_MIN:
         candidates.append(('SHORT', latest_close < previous_close))
-    if latest <= LONG_MAX and latest <= LONG_WATCH:
+    if latest <= DECELERATION_LONG_MAX:
         candidates.append(('LONG', latest_close > previous_close))
     for direction_name, price_confirmed in candidates:
         if not price_confirmed:
@@ -2650,7 +2652,7 @@ class Scanner:
                 await self.tg('sendMessage',{'chat_id':chat,'text':
                     f'Alhakimi100 V{VERSION}\nTELEGRAM CONNECTION TEST\nRSI-6 | Timeframe: 1H\n'
                     f'DIRECT LIVE LONG <= {LONG_MAX:g}\nDIRECT LIVE SHORT >= {SHORT_MIN:g}\n'
-                    f'WATCH LONG <= {LONG_WATCH:g} | WATCH SHORT >= {SHORT_WATCH:g}\n'
+                    f'RS DECEL LONG <= {DECELERATION_LONG_MAX:g} | RS DECEL SHORT >= {DECELERATION_SHORT_MIN:g}\n'
                     f'RS DECEL D1 >= {DECELERATION_D1_MIN:g}% | D2 >= {DECELERATION_D2_MIN:g}% | G3 <= {DECELERATION_G3_MAX:g}%\n'
                     '1D LONG <= 5 | SHORT >= 96\nTEST ONLY - NOT A TRADE SIGNAL\nDeveloper: AlHakimi🥇'})
             log.info('TELEGRAM_%s PASS',label)
@@ -3237,6 +3239,23 @@ def self_test():
         [1.9607843,.990099,.6622517,.621118],'LONG')
     assert short_metrics and short_metrics['d1'] >= 50 and short_metrics['d2'] >= 86
     assert long_metrics and long_metrics['d1'] >= 50 and long_metrics['d2'] >= 86
+    # The deceleration path now admits its independent RSI gates without
+    # changing the direct 99.37/1.40 impulse gates.  Patch only the closed-RSI
+    # provider here so the test isolates the gate and price-confirmation logic.
+    short_gate_values = [95.652173913,97.777777778,98.507462687,98.6]
+    long_gate_values = [4.761904762,2.439024390,1.639344262,1.538461538]
+    short_gate_rows = [(t+i*H,100.0) for i in range(9)] + [(t+9*H,99.0)]
+    long_gate_rows = [(t+i*H,100.0) for i in range(9)] + [(t+9*H,101.0)]
+    old_closed_history = globals()['closed_rsi_history']
+    try:
+        globals()['closed_rsi_history'] = lambda rows: short_gate_values
+        short_signal = deceleration_signal(short_gate_rows)
+        assert short_signal and short_signal['direction'] == 'SHORT'
+        globals()['closed_rsi_history'] = lambda rows: long_gate_values
+        long_signal = deceleration_signal(long_gate_rows)
+        assert long_signal and long_signal['direction'] == 'LONG'
+    finally:
+        globals()['closed_rsi_history'] = old_closed_history
     direct_short_rows = [(t+i*H,p) for i,p in enumerate((100.,99.,100.,101.,102.,103.,104.))]
     direct_long_rows = [(t+i*H,p) for i,p in enumerate((100.,101.,100.,99.,98.,97.,96.))]
     assert direct_impulse_signal(direct_short_rows,99.37)['direction'] == 'SHORT'
@@ -3296,7 +3315,7 @@ def self_test():
             sc.kline('UP-USDT',t,1250.)
             sc.kline('UP-USDT',t,1250.)
             # A monotonic rally is intentionally rejected: RSI alone is no
-            # longer enough after the 1.6.0 closed-candle deceleration gate.
+            # longer enough after the closed-candle deceleration gate.
             assert sc.stats['SHORT'] == 0 and store.pending() == 0
             st.trades[t] = (t+H-1000,1250.)
             now_ms = lambda: current+H-500
