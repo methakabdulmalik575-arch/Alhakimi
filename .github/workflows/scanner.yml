@@ -1,4 +1,4 @@
-name: Alhakimi100 - RSI6 V1.6.2 VIP Scanner
+name: Alhakimi100 - RSI6 V1.7.0 Direct 1H VIP Scanner
 
 on:
   workflow_dispatch:
@@ -185,7 +185,7 @@ jobs:
         if: ${{ always() && (inputs.mode == 'sample' || inputs.mode == 'market' || inputs.mode == 'stability') }}
         uses: actions/upload-artifact@v6
         with:
-          name: alhakimi100-v1.2.5-${{ inputs.mode }}-log
+          name: alhakimi100-v1.7.0-${{ inputs.mode }}-log
           path: scanner.log
           if-no-files-found: ignore
 
