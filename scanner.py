@@ -1,4 +1,4 @@
-"""Alhakimi100 V1.6.2 — BingX RSI-6 alerts with guarded optional execution.
+"""Alhakimi100 V1.7.0 — BingX RSI-6 alerts with guarded optional execution.
 Continuous mode requires a persistent Linux host and a private state directory.
 """
 import argparse
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - the workflow installs Pillow
 
 API = 'https://open-api.bingx.com'
 WS = 'wss://open-api-swap.bingx.com/swap-market'
-VERSION = '1.6.2'
+VERSION = '1.7.0'
 NETWORK_RETRY_LIMIT = 5
 NETWORK_RETRY_MAX_DELAY = 30
 # Pre-order checks may be repeated after a temporary private-API failure.
@@ -50,16 +50,11 @@ TRANSIENT_NETWORK_ERRORS = (
     OSError,
 )
 H = 3_600_000
-# 1H RSI-6 gates for the approved development strategy.
-# The direct live-threshold path is intentionally unchanged.  The independent
-# closed-candle RS-deceleration path has its own, wider RSI gates.
-LONG_MAX, SHORT_MIN = 1.40, 99.37
-DECELERATION_LONG_MAX, DECELERATION_SHORT_MIN = 2.00, 98.60
-DECELERATION_D1_MIN = 40.0
-DECELERATION_D2_MIN = 60.0
-DECELERATION_G3_MAX = 20.0
-FRAMES = {'1h': (H, LONG_MAX, SHORT_MIN),
-          '1d': (24*H, 5.0, 96.0)}
+# 1H RSI-6 gates for the direct-only strategy.
+# A live in-progress 1H candle crossing either gate creates one signal for
+# that symbol and candle. There is no 1D overlay or RS-deceleration path.
+LONG_MAX, SHORT_MIN = 2.00, 99.50
+FRAMES = {'1h': (H, LONG_MAX, SHORT_MIN)}
 REPORT_PERIOD = 20*H
 REPORT_MINUTE = 60_000
 REPORT_LEVERAGE = Decimal(20)
@@ -96,14 +91,18 @@ TRADE_CLOSE_ALL_PATH = '/openApi/swap/v2/trade/closeAllPositions'
 TRADE_CANCEL_ALL_PATH = '/openApi/swap/v2/trade/allOpenOrders'
 
 
-def env_decimal(name, default):
+def positive_decimal(value, label):
     try:
-        value = Decimal(os.getenv(name, str(default)))
+        value = Decimal(str(value))
     except (ArithmeticError, TypeError, ValueError):
-        raise ValueError(f'invalid {name}') from None
+        raise ValueError(f'invalid {label}') from None
     if not value.is_finite() or value <= 0:
-        raise ValueError(f'invalid {name}')
+        raise ValueError(f'invalid {label}')
     return value
+
+
+def env_decimal(name, default):
+    return positive_decimal(os.getenv(name, str(default)), name)
 
 
 def quantize_trade(value, places, rounding=ROUND_DOWN):
@@ -744,90 +743,13 @@ def closed_rsi_history(rows):
     return values
 
 
-def deceleration_metrics_from_rsi(values,direction_name):
-    """Calculate the first and second RS-growth decelerations.
-
-    SHORT uses RS = RSI/(100-RSI).  LONG mirrors the same strength as
-    downside RS = (100-RSI)/RSI, so both directions are measured in their
-    own impulse direction rather than comparing raw RSI points.
-    """
-    if len(values) < 4 or direction_name not in ('LONG','SHORT'):
-        return None
-    strengths = []
-    for value in values[-4:]:
-        value = float(value)
-        if not math.isfinite(value) or value <= 0 or value >= 100:
-            return None
-        if direction_name == 'SHORT':
-            strength = value/(100-value)
-        else:
-            strength = (100-value)/value
-        if not math.isfinite(strength) or strength <= 0:
-            return None
-        strengths.append(strength)
-    growth = [100*(strengths[i]/strengths[i-1]-1)
-              for i in range(1,len(strengths))]
-    if any(not math.isfinite(x) or x <= 0 for x in growth):
-        return None
-    d1 = 100*(1-growth[1]/growth[0])
-    d2 = 100*(1-growth[2]/growth[1])
-    if not all(math.isfinite(x) for x in (d1,d2)):
-        return None
-    if d1 < DECELERATION_D1_MIN or d2 < DECELERATION_D2_MIN:
-        return None
-    if not 0 <= growth[2] <= DECELERATION_G3_MAX:
-        return None
-    return {
-        'growth': tuple(growth),
-        'd1': d1,
-        'd2': d2,
-        'strength': strengths[-1],
-        'rsi': float(values[-1]),
-    }
-
-
-def deceleration_signal(rows):
-    """Evaluate the approved closed-candle RS-deceleration path.
-
-    This intentionally removes EXHAUSTION REVERSAL.  This path remains
-    independent of the direct live RSI threshold path.  It compares only
-    completed hourly candles: the latest closed RSI must pass the deceleration
-    gate, RS growth must slow through D1/D2 while G3 stays within its limit,
-    and the latest close must confirm weakening in the signal direction.
-    It returns None until every condition is true.
-    """
-    if len(rows) < 10:
-        return None
-    values = closed_rsi_history(rows)
-    if len(values) < 4:
-        return None
-    latest = values[-1]
-    previous_close = float(rows[-2][1])
-    latest_close = float(rows[-1][1])
-    candidates = []
-    if latest >= DECELERATION_SHORT_MIN:
-        candidates.append(('SHORT', latest_close < previous_close))
-    if latest <= DECELERATION_LONG_MAX:
-        candidates.append(('LONG', latest_close > previous_close))
-    for direction_name, price_confirmed in candidates:
-        if not price_confirmed:
-            continue
-        metrics = deceleration_metrics_from_rsi(values,direction_name)
-        if metrics is not None:
-            metrics['direction'] = direction_name
-            metrics['price_confirmed'] = True
-            metrics['trigger'] = 'RS_DECELERATION'
-            return metrics
-    return None
-
-
 def direct_impulse_signal(rows, live_value):
     """Return a direct 1H signal when the live RSI crosses an impulse gate.
 
-    The direct path is deliberately separate from the closed-candle
-    deceleration path.  It uses the current in-progress RSI value, so it can
-    alert as soon as the threshold is reached; the deceleration path still
-    waits for a closed candle and its D1/D2/G3 and price-confirmation rules.
+    The direct path uses the current in-progress RSI value, so it can alert as
+    soon as the threshold is crossed. It compares against the last closed RSI
+    to prevent an already-active threshold from generating a duplicate signal
+    on every websocket tick.
     """
     try:
         live_value = float(live_value)
@@ -841,21 +763,18 @@ def direct_impulse_signal(rows, live_value):
     previous_closed = closed_values[-1]
     if previous_closed < SHORT_MIN <= live_value:
         return {
-            'direction': 'SHORT', 'rsi': live_value, 'growth': (),
-            'd1': None, 'd2': None, 'price_confirmed': False,
+            'direction': 'SHORT', 'rsi': live_value,
             'trigger': 'RSI_THRESHOLD_DIRECT',
         }
     if previous_closed > LONG_MAX >= live_value:
         return {
-            'direction': 'LONG', 'rsi': live_value, 'growth': (),
-            'd1': None, 'd2': None, 'price_confirmed': False,
+            'direction': 'LONG', 'rsi': live_value,
             'trigger': 'RSI_THRESHOLD_DIRECT',
         }
     return None
 
 
 def valid_rows(rows, last=None, period=H):
-    # Daily alignment is learned from exchange candle openings, never local time.
     offset = rows[-1][0] % period if rows and period > H else 0
     return (MIN_HISTORY <= len(rows) <= HISTORY and
             all(t > 0 and (t-offset) % period == 0 and t % min(H,period) == 0 and math.isfinite(p) and p > 0 for t,p in rows) and
@@ -1101,6 +1020,10 @@ class Store:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO trade_control VALUES('paused','0')")
             self.db.execute("INSERT OR IGNORE INTO trade_control VALUES('telegram_update_offset','0')")
+            self.db.execute("INSERT OR IGNORE INTO trade_control(key,value) VALUES(?,?)",
+                            ('trade_margin_usdt',os.getenv('TRADE_MAX_MARGIN_USDT','0.51')))
+            self.db.execute("INSERT OR IGNORE INTO trade_control(key,value) VALUES(?,?)",
+                            ('trade_tp_margin_pct',os.getenv('TRADE_TP_MARGIN_PCT','50')))
             self.db.execute("UPDATE performance_delivery SET state='unknown' WHERE state='sending'")
             # Migrate only unqueued legacy results. Keep already queued/sent
             # reports immutable, and never send an old pending VIP report.
@@ -1477,9 +1400,15 @@ class BingXTradeExecutor:
         self.enabled = os.getenv('LIVE_TRADING_ENABLED','0').strip() == '1'
         self.base_url = os.getenv('BINGX_API_URL',API).rstrip('/')
         self.margin_type = os.getenv('TRADE_MARGIN_TYPE','CROSSED').upper()
-        self.max_margin = env_decimal('TRADE_MAX_MARGIN_USDT','0.51')
+        default_margin = env_decimal('TRADE_MAX_MARGIN_USDT','0.51')
+        default_profit = env_decimal('TRADE_TP_MARGIN_PCT','50')
+        self.max_margin = positive_decimal(
+            self.store.control_value('trade_margin_usdt',str(default_margin)),
+            'TRADE_MAX_MARGIN_USDT')
         self.leverage_cap = int(env_decimal('TRADE_LEVERAGE_CAP','20'))
-        self.tp_margin_pct = env_decimal('TRADE_TP_MARGIN_PCT','50')
+        self.tp_margin_pct = positive_decimal(
+            self.store.control_value('trade_tp_margin_pct',str(default_profit)),
+            'TRADE_TP_MARGIN_PCT')
         self.max_open_symbols = int(env_decimal('TRADE_MAX_OPEN_SYMBOLS','3'))
         self.manual_account_mode = os.getenv(
             'TRADE_MANUAL_ACCOUNT_MODE',self.MANUAL_ACCOUNT_MODE).upper()
@@ -1504,6 +1433,26 @@ class BingXTradeExecutor:
             raise RuntimeError('LIVE_TRADING_ENABLED requires BINGX_API_KEY and BINGX_SECRET_KEY')
         if not self.scanner.chats.get('BOT'):
             raise RuntimeError('Live trading requires the private Telegram BOT destination')
+
+    def set_margin(self, value):
+        value = positive_decimal(value,'margin USDT')
+        self.store.set_control_value('trade_margin_usdt',format(value,'f'))
+        self.max_margin = value
+        return value
+
+    def set_profit_percent(self, value):
+        value = positive_decimal(value,'profit percent')
+        self.store.set_control_value('trade_tp_margin_pct',format(value,'f'))
+        self.tp_margin_pct = value
+        return value
+
+    def settings_text(self):
+        return (f'⚙️ Current trade settings\n'
+                f'Margin: {self.max_margin:g} USDT\n'
+                f'TP profit: {self.tp_margin_pct:g}% of margin\n'
+                f'Leverage cap: {self.leverage_cap}x\n'
+                f'Margin type: {self.margin_type}\n'
+                'Commands: /margin <USDT> | /profit <percent>')
 
     @staticmethod
     def _order_object(data):
@@ -1663,7 +1612,8 @@ class BingXTradeExecutor:
             log.info('TRADE_MINIMUM_REJECT %s detail=%s',symbol,str(exc)[:120])
             return {
                 'status':'below_exchange_minimum',
-                'message':f'⛔ Skipped {symbol}: 0.51 USDT margin is below BingX minimum or precision rules'
+                'message':(f'⛔ Skipped {symbol}: {self.max_margin:g} USDT margin is '
+                           'below BingX minimum or precision rules')
             }
         return {
             'status':'ready',
@@ -1859,9 +1809,7 @@ class Scanner:
         self.timeframe,self.parent = timeframe,parent
         self.period,self.low,self.high = FRAMES[timeframe]
         self.offsets = {}
-        self.extra_frames = []
         self.history_short = set()
-        self.frame_gate = False
         self.states,self.vol = {},{}
         self.btc = BTCTrend()
         self.jobs = asyncio.PriorityQueue()
@@ -2029,16 +1977,6 @@ class Scanner:
                     limit = HISTORY+1
                 data = await self.rest('/openApi/swap/v3/quote/klines',symbol=s,interval=self.timeframe,limit=limit)
                 self.stats['rest_history'] += 1
-                if self.timeframe == '1d' and data:
-                    offsets = {int(x['time']) % self.period for x in data}
-                    if len(offsets) != 1 or next(iter(offsets)) % H:
-                        raise ValueError('inconsistent daily candle alignment')
-                    offset = next(iter(offsets))
-                    if s in self.offsets and self.offsets[s] != offset:
-                        raise ValueError('daily candle alignment changed')
-                    self.offsets[s] = offset
-                    # First discovery may have a different offset than UTC midnight.
-                    h = self.boundary(s) if not st.rows else h
                 fresh = {int(x['time']):positive(x['close']) for x in data if int(x['time']) < h}
                 if self.boundary(s) != h:
                     st.pending = False
@@ -2049,13 +1987,6 @@ class Scanner:
                 corrections = sum(t in old and old[t] != p for t,p in fresh.items())
                 old.update(fresh)
                 rows = sorted(old.items())[-HISTORY:]
-                if self.timeframe == '1d' and 0 < len(rows) < MIN_HISTORY and h-self.period in fresh:
-                    st.ready = False
-                    st.pending = False
-                    st.quarantine = True  # session-only, retry on next session
-                    self.history_short.add(s)
-                    log.info('FRAME_SHORT_HISTORY %s %s candles=%d required=%d',self.timeframe,s,len(rows),MIN_HISTORY)
-                    continue
                 if h-self.period not in fresh or not valid_rows(rows,h-self.period,self.period):
                     raise ValueError('missing or non-contiguous candles')
                 if self.blocked(s):
@@ -2076,17 +2007,6 @@ class Scanner:
                 # A live WS rollover may have made the history request obsolete.
                 if st.ready and st.rows and st.rows[-1][0] == self.boundary(s)-self.period:
                     st.pending = False
-                    continue
-                # BingX code 100410 is a symbol/timeframe data rejection seen
-                # on some daily-history requests. Retrying it repeatedly only
-                # wastes the shared REST slot; the 1D overlay can safely skip
-                # that symbol while the 1H scanner continues.
-                if self.timeframe == '1d' and 'BingX code 100410' in str(e):
-                    st.ready = False
-                    st.pending = False
-                    st.quarantine = True
-                    self.history_short.add(s)
-                    log.warning('FRAME_1D_SKIP %s reason=BINGX_CODE_100410',s)
                     continue
                 st.ready = False
                 st.failures += 1
@@ -2136,8 +2056,7 @@ class Scanner:
         self.rsi_min = min(self.rsi_min,v)
         self.rsi_max = max(self.rsi_max,v)
         # Periodic independent numeric checks, plus every ordinary threshold
-        # candidate.  The live value is audited, but it is never used as the
-        # final 1H signal value: the deceleration path uses closed candles.
+        # candidate. The current live value is the final signal value.
         live_direction = direction(v,self.timeframe)
         candidate = live_direction is not None and (t,live_direction) not in st.sent
         if candidate or min(abs(v-self.low),abs(v-self.high)) < 1e-10 or now_ms()-st.audited_at >= 60_000:
@@ -2155,18 +2074,8 @@ class Scanner:
             if min(abs(v-self.low),abs(v-self.high)) < 1e-10:
                 v = ref
                 live_direction = direction(v,self.timeframe)
-        if self.timeframe == '1h':
-            # The direct impulse path fires on the live RSI threshold
-            # crossing.  If it does not fire, keep evaluating the independent
-            # closed-candle RS-deceleration path.
-            signal = direct_impulse_signal(st.rows,v) or deceleration_signal(st.rows)
-        else:
-            # Keep the existing 1D overlay informational and unchanged.
-            signal = None
-            if live_direction is not None:
-                signal = {'direction': live_direction, 'rsi': v,
-                          'growth': (), 'd1': None, 'd2': None,
-                          'price_confirmed': True}
+        # Direct-only 1H strategy: no 1D overlay and no RS-deceleration path.
+        signal = direct_impulse_signal(st.rows,v)
         if not signal:
             return
         d = signal['direction']
@@ -2194,20 +2103,11 @@ class Scanner:
         if inserted:
             self.stats['detected'] += 1
             self.stats[d] += 1
-            if self.timeframe == '1h':
-                if signal.get('trigger') == 'RSI_THRESHOLD_DIRECT':
-                    log.info('IMPULSE_THRESHOLD_PASS %s direction=%s RSI=%.8f trigger=live_threshold',
-                             self.storage_symbol(s),d,signal['rsi'])
-                else:
-                    g1,g2,g3 = signal['growth']
-                    log.info('DECELERATION_PASS %s direction=%s RSI=%.8f G=%.2f,%.2f,%.2f D1=%.2f D2=%.2f',
-                             self.storage_symbol(s),d,signal['rsi'],g1,g2,g3,
-                             signal['d1'],signal['d2'])
+            log.info('IMPULSE_THRESHOLD_PASS %s direction=%s RSI=%.8f trigger=live_threshold',
+                     self.storage_symbol(s),d,signal['rsi'])
             log.info('SIGNAL %s %s RSI=%.8f calc_and_store_ms=%.3f base=%s',
                      self.storage_symbol(s),d,signal['rsi'],(time.monotonic_ns()-start)/1e6,st.source)
-            # Only 1H signals can open a live position. The 1D overlay remains
-            # an informational alert and is never submitted to BingX.
-            if self.timeframe == '1h' and self.trade_executor.enabled:
+            if self.trade_executor.enabled:
                 signal_id = f'{self.storage_symbol(s)}:{t}:{d}'
                 task = asyncio.create_task(
                     self.execute_trade_signal(signal_id,s,d,p,stamp))
@@ -2235,7 +2135,7 @@ class Scanner:
     def kline(self,s,t,p):
         st = self.states[s]
         h = self.boundary(s)
-        if self.blocked(s) or (self.timeframe == '1d' and s not in self.offsets) or (t-self.offsets.get(s,0)) % self.period or not h-self.period <= t <= h:
+        if self.blocked(s) or (t-self.offsets.get(s,0)) % self.period or not h-self.period <= t <= h:
             return
         if t == h-self.period:
             st.seen[t] = p
@@ -2498,12 +2398,15 @@ class Scanner:
             'chat_id':self.chats['BOT'],
             'text':('⚙️ AlHakimi automatic trading control\n'
                      f'State: {"PAUSED" if paused else "ACTIVE"}\n'
-                     'Use the buttons only for emergency control.'),
+                     f'Margin: {self.trade_executor.max_margin:g} USDT\n'
+                     f'TP profit: {self.trade_executor.tp_margin_pct:g}% of margin\n'
+                     'Commands: /margin <USDT> | /profit <percent> | /settings'),
             'reply_markup':{'inline_keyboard':[
                 [{'text':'⏸ Pause new trades','callback_data':'trade_pause'},
                  {'text':'▶️ Resume trades','callback_data':'trade_resume'}],
                 [{'text':'🚨 Close all positions','callback_data':'trade_close_prompt'},
-                 {'text':'📊 Status','callback_data':'trade_status'}]
+                 {'text':'📊 Status','callback_data':'trade_status'}],
+                [{'text':'⚙️ Settings','callback_data':'trade_settings'}]
             ]}
         })
 
@@ -2521,7 +2424,9 @@ class Scanner:
             action = callback.get('data','')
         else:
             message = update.get('message') or {}
-            action = str(message.get('text','')).split()[0].lower()
+            parts = str(message.get('text','')).strip().split()
+            action = parts[0].lower() if parts else ''
+        parts = [] if callback else str((update.get('message') or {}).get('text','')).strip().split()
         if action in ('trade_pause','/pause'):
             self.store.set_control_value('paused','1')
             await self.notify_trade('⏸ New automatic entries are paused.')
@@ -2549,6 +2454,30 @@ class Scanner:
                 await self.notify_trade(await self.trade_executor.status_text())
             except (BingXTradeError,aiohttp.ClientError,asyncio.TimeoutError) as exc:
                 await self.notify_trade(f'❌ Status query failed: {type(exc).__name__}')
+        elif action == 'trade_settings' or action == '/settings':
+            await self.notify_trade(self.trade_executor.settings_text())
+        elif action in ('/margin','/set_margin'):
+            if len(parts) != 2:
+                await self.notify_trade('Usage: /margin <USDT>\nExample: /margin 0.51')
+                return
+            try:
+                value = self.trade_executor.set_margin(parts[1])
+            except ValueError as exc:
+                await self.notify_trade(f'❌ {exc}')
+            else:
+                await self.notify_trade(
+                    f'✅ Margin updated to {value:g} USDT. It applies to new trades.')
+        elif action in ('/profit','/set_profit','/tp'):
+            if len(parts) != 2:
+                await self.notify_trade('Usage: /profit <percent>\nExample: /profit 50')
+                return
+            try:
+                value = self.trade_executor.set_profit_percent(parts[1])
+            except ValueError as exc:
+                await self.notify_trade(f'❌ {exc}')
+            else:
+                await self.notify_trade(
+                    f'✅ TP profit updated to {value:g}% of margin. It applies to new trades.')
 
     async def telegram_control_loop(self):
         """Poll private Telegram updates for the emergency control buttons."""
@@ -2650,11 +2579,11 @@ class Scanner:
                     raise RuntimeError('VIP posting permission missing')
             if send:
                 await self.tg('sendMessage',{'chat_id':chat,'text':
-                    f'Alhakimi100 V{VERSION}\nTELEGRAM CONNECTION TEST\nRSI-6 | Timeframe: 1H\n'
-                    f'DIRECT LIVE LONG <= {LONG_MAX:g}\nDIRECT LIVE SHORT >= {SHORT_MIN:g}\n'
-                    f'RS DECEL LONG <= {DECELERATION_LONG_MAX:g} | RS DECEL SHORT >= {DECELERATION_SHORT_MIN:g}\n'
-                    f'RS DECEL D1 >= {DECELERATION_D1_MIN:g}% | D2 >= {DECELERATION_D2_MIN:g}% | G3 <= {DECELERATION_G3_MAX:g}%\n'
-                    '1D LONG <= 5 | SHORT >= 96\nTEST ONLY - NOT A TRADE SIGNAL\nDeveloper: AlHakimi🥇'})
+                    f'Alhakimi100 V{VERSION}\nTELEGRAM CONNECTION TEST\n'
+                    f'RSI-6 | Timeframe: 1H only\n'
+                    f'DIRECT LONG <= {LONG_MAX:g}\nDIRECT SHORT >= {SHORT_MIN:g}\n'
+                    'No 1D overlay | No RS deceleration\n'
+                    'TEST ONLY - NOT A TRADE SIGNAL\nDeveloper: AlHakimi🥇'})
             log.info('TELEGRAM_%s PASS',label)
         await asyncio.gather(*(check(k,v) for k,v in self.chats.items()))
         log.info('TELEGRAM_CONNECTION_PASS')
@@ -2837,7 +2766,7 @@ class Scanner:
                             and st.live[0] == h and now_ms()-st.last_kline <= FRESH_MS for st in self.states.values())
                 q = len(self.states)-eligible
                 log.info('PROGRESS ready=%d/%d quarantined=%d detected=%d delivered=%d queue=%d outbox=%d',
-                         ready,len(self.states),q,self.stats['detected']+sum(x.stats['detected'] for x in self.extra_frames),self.stats['delivered'],self.jobs.qsize(),self.store.pending())
+                         ready,len(self.states),q,self.stats['detected'],self.stats['delivered'],self.jobs.qsize(),self.store.pending())
                 log.info('WS_STATS frames=%d ack=%d kline_list=%d kline_dict=%d trade=%d bad=%d unknown=%d reconnect=%d rejected=%d eligible=%d',
                          *(self.stats[k] for k in ('frames','ack','kline_list','kline_dict','trade','bad','unknown','reconnect','rejected')),eligible)
                 log.info('BTC_6H_STATUS arrow=%s candle=%s age_ms=%s reconnect=%d bad=%d',
@@ -2848,10 +2777,6 @@ class Scanner:
                          self.rsi_min if self.stats['rsi_evaluations'] else float('nan'),
                          self.rsi_max if self.stats['rsi_evaluations'] else float('nan'),
                          *(self.stats[k] for k in ('threshold_hits','LONG','SHORT','roll_ws','rest_history','corrections')))
-                if self.extra_frames:
-                    log.info('MULTIFRAME_TOTAL detected=%d delivered=%d outbox=%d',
-                             self.stats['detected']+sum(x.stats['detected'] for x in self.extra_frames),
-                             self.stats['delivered'],self.store.pending())
                 if not eligible:
                     raise RuntimeError('FAIL_FAST all markets quarantined')
                 if m-self.started > 90 and not (self.stats['kline_list'] or self.stats['kline_dict']):
@@ -2869,7 +2794,7 @@ class Scanner:
                             self.good_since = m
                         elif m-self.good_since >= 30:
                             log.info('LIVE_GATE PASS ready=%d eligible=%d',ready,eligible)
-                            if SAMPLE and self.extra_frames and all(x.frame_gate for x in self.extra_frames):
+                            if SAMPLE:
                                 return
                     else:
                         self.good_since = None
@@ -2888,56 +2813,6 @@ class Scanner:
                         self.stats['expired'] += expired
                         log.warning('ALERT_EXPIRED count=%d',expired)
             await asyncio.sleep(.25)
-
-    async def frame_monitor(self):
-        last_report = 0.
-        while True:
-            for s,st in self.states.items():
-                if self.blocked(s):
-                    continue
-                h = self.boundary(s)
-                if st.last_kline and now_ms()-st.last_kline > FRESH_MS:
-                    st.continuity = False
-                if st.rows and st.rows[-1][0] != h-self.period and now_ms()-h >= BOUNDARY_GRACE_MS:
-                    self.evaluate(s)
-                    if st.rows[-1][0] != h-self.period:
-                        self.schedule(s)
-            m = time.monotonic()
-            if m-last_report >= 10:
-                last_report = m
-                eligible = sum(not self.blocked(s) for s in self.states)
-                ready = sum(bool(not self.blocked(s) and st.ready and st.connected and st.rows and
-                            st.rows[-1][0] == self.boundary(s)-self.period and st.live[0] == self.boundary(s) and
-                            now_ms()-st.last_kline <= FRESH_MS) for s,st in self.states.items())
-                log.info('FRAME_PROGRESS %s ready=%d/%d eligible=%d short_history=%d detected=%d queue=%d',
-                         self.timeframe,ready,len(self.states),eligible,len(self.history_short),self.stats['detected'],self.jobs.qsize())
-                log.info('FRAME_AUDIT %s evaluations=%d audits=%d mismatch=%d min=%.8f max=%.8f long=%d short=%d ws_roll=%d reconnect=%d bad=%d',
-                         self.timeframe,self.stats['rsi_evaluations'],self.stats['rsi_audits'],self.stats['rsi_mismatch'],
-                         self.rsi_min if self.stats['rsi_evaluations'] else float('nan'),
-                         self.rsi_max if self.stats['rsi_evaluations'] else float('nan'),
-                         *(self.stats[k] for k in ('LONG','SHORT','roll_ws','reconnect','bad')))
-                self.frame_gate = bool(eligible and ready/eligible >= .95 and self.stats['trade'] and not any(st.pending for st in self.states.values()))
-                if self.frame_gate:
-                    log.info('FRAME_GATE %s PASS ready=%d eligible=%d',self.timeframe,ready,eligible)
-            await asyncio.sleep(.25)
-
-    async def run_extra_frame(self):
-        # No duplicate sender, ticker, BTC stream, database or REST rate limiter.
-        self.chats,self.wake = self.parent.chats,self.parent.wake
-        await self.markets()
-        syms = list(self.states)
-        tasks = [asyncio.create_task(self.history_worker()),asyncio.create_task(self.frame_monitor())]
-        tasks += [asyncio.create_task(self.socket(syms[i:i+GROUP])) for i in range(0,len(syms),GROUP)]
-        try:
-            done,_ = await asyncio.wait(tasks,return_when=asyncio.FIRST_EXCEPTION)
-            for task in done:
-                task.result()
-        finally:
-            for handle in self.retry_handles:
-                handle.cancel()
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks,return_exceptions=True)
 
     async def trade_reconcile_loop(self):
         """Resolve uncertain orders by clientOrderId; never submit a retry."""
@@ -3016,13 +2891,11 @@ class Scanner:
         sockets = [asyncio.create_task(self.socket(syms[i:i+GROUP])) for i in range(0,len(syms),GROUP)]
         # An all-quarantined socket can finish normally; critical worker exit cannot.
         btc_task = asyncio.create_task(self.btc_socket())
-        self.extra_frames = [Scanner(self.http,self.store,timeframe=f,parent=self) for f in ('1d',)]
-        extra_tasks = {asyncio.create_task(x.run_extra_frame()):x for x in self.extra_frames}
         report_tasks = []
         if self.chats.get('BOT'):
             report_tasks = [asyncio.create_task(self.performance_worker()),
                             asyncio.create_task(self.send_performance('BOT',self.chats['BOT']))]
-        watched = set(critical+sockets+[stop_task,btc_task]+list(extra_tasks)+report_tasks)
+        watched = set(critical+sockets+[stop_task,btc_task]+report_tasks)
         try:
             while watched:
                 done,_ = await asyncio.wait(watched,return_when=asyncio.FIRST_COMPLETED)
@@ -3031,16 +2904,6 @@ class Scanner:
                     if task == stop_task:
                         await self.drain_closeout()
                         return
-                    if task in extra_tasks:
-                        frame = extra_tasks[task]
-                        try:
-                            task.result()
-                        except Exception as e:
-                            log.error('FRAME_WORKER_EXIT %s type=%s',frame.timeframe,type(e).__name__)
-                        else:
-                            log.warning('FRAME_WORKER_EXIT %s normal=1',frame.timeframe)
-                        # Failures of an added frame must not kill the original 1H scan.
-                        continue
                     if task in report_tasks:
                         try:
                             task.result()
@@ -3068,9 +2931,9 @@ class Scanner:
         finally:
             for handle in self.retry_handles:
                 handle.cancel()
-            for task in critical+sockets+[stop_task,btc_task]+list(extra_tasks)+report_tasks:
+            for task in critical+sockets+[stop_task,btc_task]+report_tasks:
                 task.cancel()
-            await asyncio.gather(*critical,*sockets,stop_task,btc_task,*extra_tasks,*report_tasks,return_exceptions=True)
+            await asyncio.gather(*critical,*sockets,stop_task,btc_task,*report_tasks,return_exceptions=True)
             trade_calls = list(self.trade_tasks)
             for task in trade_calls:
                 task.cancel()
@@ -3232,34 +3095,11 @@ def self_test():
     down = [(a,2000-b) for a,b in up]
     flat = [(a,5.) for a,b in up]
     assert rsi(*seed(up)) == 100 and rsi(*seed(down)) == 0 and rsi(*seed(flat)) == 50
-    assert [direction(v) for v in (1.399,1.40,1.401,99.369,99.37,99.371)] == ['LONG','LONG',None,None,'SHORT','SHORT']
-    short_metrics = deceleration_metrics_from_rsi(
-        [98.0392157,99.009901,99.337748,99.378882],'SHORT')
-    long_metrics = deceleration_metrics_from_rsi(
-        [1.9607843,.990099,.6622517,.621118],'LONG')
-    assert short_metrics and short_metrics['d1'] >= 50 and short_metrics['d2'] >= 86
-    assert long_metrics and long_metrics['d1'] >= 50 and long_metrics['d2'] >= 86
-    # The deceleration path now admits its independent RSI gates without
-    # changing the direct 99.37/1.40 impulse gates.  Patch only the closed-RSI
-    # provider here so the test isolates the gate and price-confirmation logic.
-    short_gate_values = [95.652173913,97.777777778,98.507462687,98.6]
-    long_gate_values = [4.761904762,2.439024390,1.639344262,1.538461538]
-    short_gate_rows = [(t+i*H,100.0) for i in range(9)] + [(t+9*H,99.0)]
-    long_gate_rows = [(t+i*H,100.0) for i in range(9)] + [(t+9*H,101.0)]
-    old_closed_history = globals()['closed_rsi_history']
-    try:
-        globals()['closed_rsi_history'] = lambda rows: short_gate_values
-        short_signal = deceleration_signal(short_gate_rows)
-        assert short_signal and short_signal['direction'] == 'SHORT'
-        globals()['closed_rsi_history'] = lambda rows: long_gate_values
-        long_signal = deceleration_signal(long_gate_rows)
-        assert long_signal and long_signal['direction'] == 'LONG'
-    finally:
-        globals()['closed_rsi_history'] = old_closed_history
+    assert [direction(v) for v in (1.999,2.00,2.001,99.499,99.50,99.501)] == ['LONG','LONG',None,None,'SHORT','SHORT']
     direct_short_rows = [(t+i*H,p) for i,p in enumerate((100.,99.,100.,101.,102.,103.,104.))]
     direct_long_rows = [(t+i*H,p) for i,p in enumerate((100.,101.,100.,99.,98.,97.,96.))]
-    assert direct_impulse_signal(direct_short_rows,99.37)['direction'] == 'SHORT'
-    assert direct_impulse_signal(direct_long_rows,1.40)['direction'] == 'LONG'
+    assert direct_impulse_signal(direct_short_rows,99.50)['direction'] == 'SHORT'
+    assert direct_impulse_signal(direct_long_rows,2.00)['direction'] == 'LONG'
     assert parse_klines([{'T':t,'c':'123'}]) == [(t,123.)]
     assert parse_klines({'K':{'t':t,'T':t+H-1,'c':'123'}}) == [(t,123.)]
     assert direction(0) == 'LONG' and direction(100) == 'SHORT' and direction(5) is None
@@ -3314,8 +3154,8 @@ def self_test():
             sc.states['UP-USDT'] = st = State(); st.load(up); st.connected = True
             sc.kline('UP-USDT',t,1250.)
             sc.kline('UP-USDT',t,1250.)
-            # A monotonic rally is intentionally rejected: RSI alone is no
-            # longer enough after the closed-candle deceleration gate.
+            # A monotonic rally that was already above the threshold on the
+            # previous closed candle must not create a duplicate crossing.
             assert sc.stats['SHORT'] == 0 and store.pending() == 0
             st.trades[t] = (t+H-1000,1250.)
             now_ms = lambda: current+H-500
@@ -3400,53 +3240,10 @@ def self_test():
             await asyncio.gather(*tasks,return_exceptions=True)
             store.close()
     asyncio.run(test_senders())
-    for f,lo,hi in [('1d',5.,96.)]:
-        assert [direction(v,f) for v in (lo-.001,lo,lo+.001,hi-.001,hi,hi+.001)] == ['LONG','LONG',None,None,'SHORT','SHORT']
-    old_hour,old_now = hour,now_ms
-    try:
-        t = 300*24*H  # same instant for both frames
-        hour = lambda: t
-        now_ms = lambda: t+1000
-        store = Store(':memory:')
-        root = Scanner(None,store)
-        root.chats = {'BOT':'1','VIP':'-1001'}
-        root.wake = {}
-        root.states['TEST-USDT'] = State()
-        for f in ('1h','1d'):
-            sc = root if f == '1h' else Scanner(None,store,timeframe=f,parent=root)
-            sc.chats = root.chats
-            sc.wake = root.wake
-            sc.offsets['TEST-USDT'] = 0
-            period = sc.period
-            st = sc.states['TEST-USDT'] = State()
-            st.load([(t-(250-i)*period,float(1000+i)) for i in range(250)])
-            st.connected = True
-            sc.kline('TEST-USDT',t,1250.)
-            sc.kline('TEST-USDT',t,1250.)
-            if f == '1h':
-                assert sc.stats['SHORT'] == 0
-            else:
-                assert sc.stats['SHORT'] == 1
-            store.save(sc.storage_symbol('TEST-USDT'),st)
-            assert store.load(sc.storage_symbol('TEST-USDT'),period)
-            assert parse_klines([{'T':t,'c':'123'}],period) == [(t,123.)]
-        assert store.pending() == 2
-        keys = {r[0] for r in store.db.execute('SELECT id FROM signals')}
-        assert keys == {f'1d:TEST-USDT:{t}:SHORT'}
-        texts = {r[0] for r in store.db.execute('SELECT text FROM outbox')}
-        assert any('Timeframe: 1D' in x for x in texts)
-        assert not any('Timeframe: 1H' in x for x in texts)
-        daily = Scanner(None,store,timeframe='1d',parent=root)
-        daily.offsets['TEST-USDT'] = 16*H
-        assert daily.boundary('TEST-USDT',t+H) == t-8*H
-        assert valid_rows([(t-8*H-i*24*H,1.) for i in reversed(range(100))],period=24*H)
-        store.close()
-    finally:
-        hour,now_ms = old_hour,old_now
     trade_self_test()
     performance_self_test()
     closeout_self_test()
-    print('MULTIFRAME_SELF_TEST PASS: 1H/1D thresholds, separate storage, duplicate prevention, alert timeframe, daily alignment')
+    print('DIRECT_1H_SELF_TEST PASS: 1H thresholds, no 1D overlay, duplicate crossing prevention')
     print('SELF_TEST PASS: RSI reference, thresholds, rollover, late correction, SQLite restore, outbox, lock, independent destinations, expiry, BTC 6H, alert layout and timing, edit failure')
 
 
